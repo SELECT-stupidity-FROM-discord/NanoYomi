@@ -18,6 +18,7 @@ mod host;
 mod images;
 mod input;
 mod library;
+mod ln;
 mod manga;
 mod menu;
 mod migrate;
