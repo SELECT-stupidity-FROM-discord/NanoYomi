@@ -1018,7 +1018,7 @@ impl Library {
 }
 
 /// "SUN 16 NOV" for a date in milliseconds.
-fn day_label(ms: i64) -> String {
+pub(crate) fn day_label(ms: i64) -> String {
     const DAYS: [&str; 7] = ["THU", "FRI", "SAT", "SUN", "MON", "TUE", "WED"];
     const MONTHS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     let ymd = crate::manga::ymd(ms);
@@ -1027,7 +1027,7 @@ fn day_label(ms: i64) -> String {
 }
 
 /// A cover with a READING or CAUGHT UP label and a thin progress line along the bottom.
-fn card_cover(cover: AnyElement, read: Option<f32>, caught_up: bool) -> impl IntoElement {
+pub(crate) fn card_cover(cover: AnyElement, read: Option<f32>, caught_up: bool) -> impl IntoElement {
     // Marking everything read leaves no reading progress, but it's still caught up
     div().relative().child(cover).when_some(read.or(caught_up.then_some(1.)), |d, f| {
         let label = if caught_up { "CAUGHT UP" } else { "READING" };

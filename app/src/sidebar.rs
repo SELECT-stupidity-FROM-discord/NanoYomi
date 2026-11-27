@@ -10,7 +10,7 @@ pub const NARROW: f32 = 64.;
 pub(crate) struct Tip(pub SharedString);
 
 /// The source being dragged, and whether it is in the pinned group
-struct Dragged(String, bool);
+pub(crate) struct Dragged(pub String, pub bool);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
