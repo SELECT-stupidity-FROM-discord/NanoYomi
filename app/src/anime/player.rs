@@ -97,8 +97,9 @@ async fn launch(
         (false, false) => format!("{header_cookie}; {host_cookies}"),
     };
 
-    let playable = if is_torrent(url) {
-        return Err("This episode is a torrent, and Nano can't stream those yet.".into());
+    let playable = if super::torrent::is_torrent(url) {
+        let raw = url.to_string();
+        cx.background_executor().spawn(async move { super::torrent::stream_url(&raw) }).await?
     } else {
         super::proxy::set_extra_headers(url, extra_headers.clone());
         stream_target(url, &user_agent, &referer, &cookies)
@@ -441,9 +442,4 @@ mod tests {
         assert!(auto.len() >= 3);
         assert!(auto[0].0.contains("mpv"));
     }
-}
-
-fn is_torrent(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("magnet:") || lower.split('?').next().is_some_and(|path| path.ends_with(".torrent"))
 }

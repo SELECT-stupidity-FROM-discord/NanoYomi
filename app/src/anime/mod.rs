@@ -12,6 +12,7 @@ pub mod registry;
 mod settings;
 mod show;
 pub mod store;
+mod torrent;
 
 use crate::covers::{CARD_H, CARD_W, Fetch, cover};
 use crate::host::Host;
