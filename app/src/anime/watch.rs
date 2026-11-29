@@ -1,6 +1,7 @@
-//! The built-in player: libmpv draws into an OpenGL view over this screen's video area, with mpv's own controls drawn in the picture.
-//! Nano adds a bar above it, keeps the episode's progress, and marks it watched.
+//! The built-in player: libmpv draws into an OpenGL view over this screen's video area.
+//! Nano draws its own controls into that picture (see `controls`), keeps the episode's progress, and marks it watched.
 
+use super::controls::{self, Action, Menu, MenuItem, MenuKind, Rect, State};
 use super::mpv::{Event, Kind, Mpv, Render, Value};
 use super::player::Playback;
 use super::store::{AnimeStore, Episode, Show};
@@ -18,36 +19,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
-/// How long the top bar stays after the mouse last moved.
-const BAR_STAYS: Duration = Duration::from_millis(2500);
-/// The top bar's height, and how far in its text starts so it clears the window's own buttons.
-const BAR_H: f32 = 96.;
-/// How many strips make up the fade.
-const BANDS: i32 = 28;
-const BAR_X: f32 = 92.;
-/// The Back button's reach, in the same pixels.
-const BACK_W: f32 = 130.;
-
-/// ASS text for the top bar: a fading dark band, the Back button and the title. Sized in the player's own pixels.
-fn bar_overlay(title: &str, w: f32, h: f32) -> String {
-    let mut out = String::new();
-    // Thin bands, dark at the top to clear at the bottom, since ASS has no gradient. Enough of them that no stripe shows.
-    for i in 0..BANDS {
-        let (y0, y1) = (BAR_H * i as f32 / BANDS as f32, BAR_H * (i + 1) as f32 / BANDS as f32);
-        let alpha = 0x4A + ((0xFF - 0x4A) as f32 * (i as f32 / BANDS as f32).powf(0.75)) as i32;
-        out += &format!("{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\1a&H{alpha:02X}&\\p1}}m 0 {y0} l {w} {y0} {w} {y1} 0 {y1}{{\\p0}}\n");
-    }
-    // Braces and backslashes would be read as ASS tags.
-    let clean: String = title.chars().map(|c| if matches!(c, '{' | '}' | '\\' | '\n') { ' ' } else { c }).collect();
-    let text = BAR_X + 118.;
-    out += &format!("{{\\an7\\pos({BAR_X},34)\\fs28\\bord0\\shad1\\1c&HFFFFFF&}}\u{2039}  Back\n");
-    out += &format!("{{\\an7\\pos({text},34)\\fs28\\bord0\\shad1\\1c&HFFFFFF&\\1a&H30&\\clip({text},0,{},{h})}}{clean}", (w - 40.).max(text + 1.));
-    out
-}
+/// How long the controls stay after a key press.
+const FLASH: Duration = Duration::from_millis(2500);
+/// The speeds the speed menu offers.
+const SPEEDS: [f64; 7] = [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.];
 
 pub enum WatchEvent {
     /// The viewer left, or the episode ended.
     Done,
+    /// The viewer asked for the episode after this one, which is named by its address.
+    Next(String),
+}
+
+/// What a press on the seek bar or volume slider is dragging.
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Seek,
+    Volume,
 }
 
 pub struct Watch {
@@ -61,24 +49,43 @@ pub struct Watch {
     redraw: mpsc::UnboundedSender<Event>,
     /// Where the video area starts in the window, for turning a mouse position into one in the video.
     origin: Rc<Cell<(f32, f32)>>,
-    /// The video area's size, which the top bar is drawn to.
+    /// The video area's size, which the controls are drawn to.
     size: Rc<Cell<(f32, f32)>>,
     /// Set while a redraw is already queued, so a burst of frames doesn't pile up behind a slow one.
     pending: Arc<AtomicBool>,
     /// A frame was dropped because the window was hidden, so draw again when it's back.
     skipped: bool,
-    bar_shown: bool,
-    /// The pointer is up in the bar's reach, where it stays until the pointer leaves.
+
+    // What the controls show, and where they can be clicked.
     hover_top: bool,
-    bar_drawn: (i32, i32),
+    hover_bottom: bool,
+    hover_seek: Option<f32>,
+    flash_until: Option<Instant>,
+    menu: Option<Menu>,
+    drag: Option<Drag>,
+    hits: Vec<(Rect, Action)>,
+    shown: (bool, bool),
+    drawn: (i32, i32),
+    painted_at: Instant,
+    paint_due: bool,
     last_move: Instant,
+    last_seek: Instant,
+
+    // The player's own state, as mpv reports it.
+    position: f64,
+    duration: f64,
+    buffered: f64,
+    paused: bool,
+    volume: f64,
+    muted: bool,
+    speed: f64,
+
     source: String,
     show_url: String,
     title: SharedString,
     episode: Episode,
+    has_next: bool,
     store: Entity<AnimeStore>,
-    position: f64,
-    duration: f64,
     finished: bool,
     error: Option<SharedString>,
     fullscreen: bool,
@@ -94,11 +101,10 @@ fn configure(mpv: &Mpv, playback: &Playback, resume: f64, title: &str) -> Result
     let base = [
         // Nano owns the window and the GL context, and mpv only renders into them.
         ("vo", "libmpv"),
-        // mpv's own on-screen controls, so seeking, tracks and speed work without rebuilding them here.
-        ("osc", "yes"),
+        // Nano draws the controls. mpv's own would sit under them.
+        ("osc", "no"),
         ("input-default-bindings", "yes"),
         ("input-vo-keyboard", "yes"),
-        ("cursor-autohide", "1500"),
         // A reader's own mpv.conf and a yt-dlp hook would only get in the way of a video that's already resolved.
         ("config", "no"),
         ("ytdl", "no"),
@@ -121,7 +127,18 @@ fn configure(mpv: &Mpv, playback: &Playback, resume: f64, title: &str) -> Result
         }
     }
     mpv.start()?;
-    for (id, name, kind) in [(1, "time-pos", Kind::Double), (2, "duration", Kind::Double), (3, "eof-reached", Kind::Flag), (4, "fullscreen", Kind::Flag)] {
+    let watched = [
+        (1, "time-pos", Kind::Double),
+        (2, "duration", Kind::Double),
+        (3, "eof-reached", Kind::Flag),
+        (4, "fullscreen", Kind::Flag),
+        (5, "pause", Kind::Flag),
+        (6, "volume", Kind::Double),
+        (7, "mute", Kind::Flag),
+        (8, "speed", Kind::Double),
+        (9, "demuxer-cache-time", Kind::Double),
+    ];
+    for (id, name, kind) in watched {
         mpv.observe(id, name, kind)?;
     }
     Ok(())
@@ -129,7 +146,7 @@ fn configure(mpv: &Mpv, playback: &Playback, resume: f64, title: &str) -> Result
 
 impl Watch {
     /// Starts mpv first, so a failure comes back as an error instead of a half-made screen.
-    pub fn open(playback: Playback, show: &Show, episode: &Episode, store: Entity<AnimeStore>, window: &mut Window, cx: &mut gpui::App) -> Result<Entity<Self>, String> {
+    pub fn open(playback: Playback, show: &Show, episode: &Episode, has_next: bool, store: Entity<AnimeStore>, window: &mut Window, cx: &mut gpui::App) -> Result<Entity<Self>, String> {
         let surface = Rc::new(Surface::new(window)?);
         let mpv = Arc::new(Mpv::new()?);
         let resume = show.progress.as_ref().filter(|p| p.episode == episode.url && p.position > 0.).map_or(0., |p| p.position);
@@ -176,9 +193,9 @@ impl Watch {
             });
             let focus = cx.focus_handle();
             focus.focus(window, cx);
-            // The top bar goes away when the mouse has been still for a moment.
+            // Hides the controls when they've had their time, and catches up after a minimize.
             let tick = cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(Duration::from_millis(400)).await;
+                cx.background_executor().timer(Duration::from_millis(150)).await;
                 if this.update(cx, |this: &mut Watch, _| this.tick()).is_err() {
                     break;
                 }
@@ -194,17 +211,32 @@ impl Watch {
                 size: Rc::new(Cell::new((0., 0.))),
                 pending,
                 skipped: false,
-                bar_shown: false,
                 hover_top: false,
-                bar_drawn: (0, 0),
+                hover_bottom: false,
+                hover_seek: None,
+                flash_until: None,
+                menu: None,
+                drag: None,
+                hits: vec![],
+                shown: (false, false),
+                drawn: (0, 0),
+                painted_at: Instant::now(),
+                paint_due: false,
                 last_move: Instant::now(),
+                last_seek: Instant::now(),
+                position: resume,
+                duration: 0.,
+                buffered: 0.,
+                paused: false,
+                volume: 100.,
+                muted: false,
+                speed: 1.,
                 source,
                 show_url,
                 title: title.into(),
                 episode,
+                has_next,
                 store,
-                position: resume,
-                duration: 0.,
                 finished: false,
                 error: None,
                 fullscreen: false,
@@ -225,13 +257,31 @@ impl Watch {
                     if self.saved_at.elapsed() >= SAVE_EVERY {
                         self.save(cx);
                     }
+                    self.paint(false);
                 }
                 ("duration", Value::Double(d)) => self.duration = d,
+                ("demuxer-cache-time", Value::Double(t)) => self.buffered = t,
+                ("pause", Value::Flag(p)) => {
+                    self.paused = p;
+                    self.paint(false);
+                }
+                ("volume", Value::Double(v)) => {
+                    self.volume = v;
+                    self.paint(false);
+                }
+                ("mute", Value::Flag(m)) => {
+                    self.muted = m;
+                    self.paint(false);
+                }
+                ("speed", Value::Double(s)) => {
+                    self.speed = s;
+                    self.paint(false);
+                }
                 ("eof-reached", Value::Flag(true)) => {
                     self.finished = true;
                     self.finish(cx);
                 }
-                // mpv's own fullscreen button asks for it, and the window is what actually goes fullscreen.
+                // A key bound to fullscreen asks for it, and the window is what actually goes fullscreen.
                 ("fullscreen", Value::Flag(true)) => {
                     let _ = self.mpv.set("fullscreen", "no");
                     self.toggle_fullscreen(window, cx);
@@ -240,14 +290,14 @@ impl Watch {
             },
             Event::EndFile { error: true, .. } => {
                 self.error = Some("The video wouldn't play. Try another episode or a different source.".into());
-                self.show_bar();
+                self.paint(true);
                 cx.notify();
             }
             _ => {}
         }
     }
 
-    /// Draws mpv's latest frame, and its controls, into the video view.
+    /// Draws mpv's latest frame, and the controls in it, into the video view.
     fn draw(&mut self) {
         self.pending.store(false, Ordering::Release);
         if self.render.is_none() {
@@ -263,10 +313,10 @@ impl Watch {
             self.skipped = true;
             return;
         }
-        // The bar is drawn to the video's size, so it follows a resize.
+        // The controls are drawn to the video's size, so they follow a resize.
         let (lw, lh) = self.size.get();
-        if self.bar_shown && (lw as i32, lh as i32) != self.bar_drawn {
-            self.paint_bar();
+        if (self.shown.0 || self.shown.1) && (lw as i32, lh as i32) != self.drawn {
+            self.paint(true);
         }
         let (w, h) = self.surface.pixels();
         if w > 0 && h > 0 {
@@ -279,32 +329,64 @@ impl Watch {
         }
     }
 
-    fn bar_title(&self) -> String {
-        self.error.as_ref().map_or_else(|| self.title.to_string(), |e| e.to_string())
+    fn flashing(&self) -> bool {
+        self.flash_until.is_some_and(|t| t > Instant::now())
     }
 
-    /// Draws the top bar into the picture, to the size the video area is now.
-    fn paint_bar(&mut self) {
+    /// Shows the controls for a moment, as feedback for a key press.
+    fn flash(&mut self) {
+        self.flash_until = Some(Instant::now() + FLASH);
+        self.paint(true);
+    }
+
+    /// Puts the controls in the picture, or takes them out, to match what the pointer and the player are doing.
+    fn paint(&mut self, force: bool) {
         let (w, h) = self.size.get();
         if w <= 0. || h <= 0. {
             return;
         }
-        self.bar_drawn = (w as i32, h as i32);
-        let _ = self.mpv.command(&["osd-overlay", "1", "ass-events", &bar_overlay(&self.bar_title(), w, h), &format!("{}", w as i32), &format!("{}", h as i32)]);
+        let top = self.hover_top || self.error.is_some();
+        let bottom = self.hover_bottom || self.flashing() || self.menu.is_some() || self.drag.is_some();
+        if !top && !bottom {
+            if self.shown != (false, false) {
+                self.shown = (false, false);
+                self.hits.clear();
+                let _ = self.mpv.command(&["osd-overlay", "1", "none", ""]);
+            }
+            return;
+        }
+        // Frames and progress ticks arrive faster than anyone needs the controls redrawn.
+        let gap = if self.drag.is_some() || self.hover_seek.is_some() { 40 } else { 200 };
+        if !force && self.shown == (top, bottom) && self.drawn == (w as i32, h as i32) && self.painted_at.elapsed() < Duration::from_millis(gap) {
+            self.paint_due = true;
+            return;
+        }
+        let state = State {
+            title: self.error.as_ref().map_or_else(|| self.title.to_string(), |e| e.to_string()),
+            top,
+            bottom,
+            position: self.position,
+            duration: self.duration,
+            buffered: self.buffered,
+            paused: self.paused,
+            volume: self.volume,
+            muted: self.muted,
+            speed: self.speed,
+            has_next: self.has_next,
+            hover: self.hover_seek,
+            dragging: self.drag == Some(Drag::Seek),
+            menu: self.menu.clone(),
+        };
+        let layout = controls::layout(&state, w, h);
+        let _ = self.mpv.command(&["osd-overlay", "1", "ass-events", &layout.ass, &format!("{}", w as i32), &format!("{}", h as i32)]);
+        self.hits = layout.hits;
+        self.shown = (top, bottom);
+        self.drawn = (w as i32, h as i32);
+        self.painted_at = Instant::now();
+        self.paint_due = false;
     }
 
-    fn show_bar(&mut self) {
-        self.last_move = Instant::now();
-        self.bar_shown = true;
-        self.paint_bar();
-    }
-
-    fn hide_bar(&mut self) {
-        self.bar_shown = false;
-        let _ = self.mpv.command(&["osd-overlay", "1", "none", ""]);
-    }
-
-    /// Hides the bar once the mouse has rested, unless it's telling you something went wrong. Also redraws after a minimize.
+    /// Catches up on a redraw that was held back, drops stale hover, and redraws after a minimize.
     fn tick(&mut self) {
         if self.skipped && self.surface.visible() {
             self.skipped = false;
@@ -312,29 +394,192 @@ impl Watch {
                 let _ = self.redraw.unbounded_send(Event::Redraw);
             }
         }
-        if self.bar_shown && self.error.is_none() && !self.hover_top && self.last_move.elapsed() > BAR_STAYS {
-            self.hide_bar();
+        // No movement for a while means the pointer has probably left the window without saying so.
+        if self.menu.is_none() && self.drag.is_none() && self.last_move.elapsed() > Duration::from_secs(4) {
+            self.hover_top = false;
+            self.hover_bottom = false;
+            self.hover_seek = None;
+        }
+        if self.paint_due || self.shown.1 || self.shown.0 {
+            self.paint(false);
         }
     }
 
-    /// True for a click on the bar's Back button, with the bar showing.
-    fn on_back(&self, p: Point<Pixels>) -> bool {
+    /// A position in the window, in the video area's own pixels.
+    fn rel(&self, p: Point<Pixels>) -> (f32, f32) {
         let (ox, oy) = self.origin.get();
-        let (x, y) = (f32::from(p.x) - ox, f32::from(p.y) - oy);
-        self.bar_shown && y < BAR_H && x > BAR_X - 12. && x < BAR_X + BACK_W
+        (f32::from(p.x) - ox, f32::from(p.y) - oy)
     }
 
-    /// A position in the window as mpv wants it: real pixels from the video's top-left.
-    fn in_video(&self, p: Point<Pixels>) -> (String, String) {
-        let (ox, oy) = self.origin.get();
+    /// The control under a point, the topmost first.
+    fn hit(&self, x: f32, y: f32) -> Option<(Rect, Action)> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).cloned()
+    }
+
+    /// A position as mpv wants it for its own mouse handling: real pixels from the video's top-left.
+    fn in_video(&self, x: f32, y: f32) -> (String, String) {
         let s = self.surface.scale();
-        let at = |v: Pixels, o: f32| (((f32::from(v) - o) * s).max(0.) as i32).to_string();
-        (at(p.x, ox), at(p.y, oy))
+        (((x * s).max(0.) as i32).to_string(), ((y * s).max(0.) as i32).to_string())
     }
 
-    fn mouse(&self, p: Point<Pixels>) {
-        let (x, y) = self.in_video(p);
-        let _ = self.mpv.command(&["mouse", &x, &y]);
+    fn seek_to(&mut self, fraction: f32, exact: bool) {
+        if self.duration <= 0. {
+            return;
+        }
+        let secs = format!("{:.2}", self.duration * fraction as f64);
+        let mode = if exact { "absolute+exact" } else { "absolute+keyframes" };
+        let _ = self.mpv.command(&["seek", &secs, mode]);
+        // Show where it's going before mpv has caught up.
+        self.position = self.duration * fraction as f64;
+        self.last_seek = Instant::now();
+    }
+
+    fn set_volume(&mut self, fraction: f32) {
+        let v = (fraction * 100.).round();
+        let _ = self.mpv.set("volume", &format!("{v}"));
+        if self.muted {
+            let _ = self.mpv.set("mute", "no");
+        }
+        self.volume = v as f64;
+    }
+
+    /// The audio or subtitle tracks the file has, as menu rows.
+    fn tracks(&self, kind: MenuKind) -> Vec<MenuItem> {
+        let wanted = if kind == MenuKind::Subtitles { "sub" } else { "audio" };
+        let n: usize = self.mpv.get("track-list/count").and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut items = vec![];
+        let mut any = false;
+        for i in 0..n {
+            let get = |field: &str| self.mpv.get(&format!("track-list/{i}/{field}")).filter(|v| !v.is_empty());
+            if get("type").as_deref() != Some(wanted) {
+                continue;
+            }
+            let (id, title, lang) = (get("id").unwrap_or_default(), get("title"), get("lang"));
+            let selected = get("selected").as_deref() == Some("yes");
+            any |= selected;
+            let label = match (lang, title) {
+                (Some(l), Some(t)) => format!("{}  ·  {t}", l.to_uppercase()),
+                (Some(l), None) => l.to_uppercase(),
+                (None, Some(t)) => t,
+                (None, None) => format!("Track {id}"),
+            };
+            items.push(MenuItem { label, value: id, selected });
+        }
+        if kind == MenuKind::Subtitles {
+            items.insert(0, MenuItem { label: "Off".into(), value: "no".into(), selected: !any });
+        } else if items.is_empty() {
+            items.push(MenuItem { label: "No other audio".into(), value: "auto".into(), selected: true });
+        }
+        items
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) {
+        if self.menu.as_ref().is_some_and(|m| m.kind == kind) {
+            self.menu = None;
+        } else {
+            let items = match kind {
+                MenuKind::Speed => SPEEDS.iter().map(|&v| MenuItem { label: format!("{v}x"), value: format!("{v}"), selected: (self.speed - v).abs() < 0.01 }).collect(),
+                _ => self.tracks(kind),
+            };
+            self.menu = Some(Menu { kind, items });
+        }
+        self.paint(true);
+    }
+
+    /// Does what a control does when it's clicked.
+    fn act(&mut self, action: Action, rect: Rect, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Back => self.leave(window, cx),
+            Action::PlayPause => {
+                let _ = self.mpv.command(&["cycle", "pause"]);
+            }
+            Action::Mute => {
+                let _ = self.mpv.command(&["cycle", "mute"]);
+            }
+            Action::Next => self.next(cx),
+            Action::Fullscreen => self.toggle_fullscreen(window, cx),
+            Action::SeekBar => {
+                self.drag = Some(Drag::Seek);
+                self.seek_to(rect.along(x), false);
+            }
+            Action::VolumeBar => {
+                self.drag = Some(Drag::Volume);
+                self.set_volume(rect.along(x));
+            }
+            Action::OpenMenu(kind) => self.open_menu(kind),
+            Action::Pick(kind, value) => {
+                let property = match kind {
+                    MenuKind::Subtitles => "sid",
+                    MenuKind::Audio => "aid",
+                    MenuKind::Speed => "speed",
+                };
+                let _ = self.mpv.set(property, &value);
+                self.menu = None;
+            }
+            Action::Nothing => {}
+        }
+        self.paint(true);
+    }
+
+    fn mouse_moved(&mut self, p: Point<Pixels>) {
+        let (x, y) = self.rel(p);
+        let (_, h) = self.size.get();
+        let (mx, my) = self.in_video(x, y);
+        let _ = self.mpv.command(&["mouse", &mx, &my]);
+        self.last_move = Instant::now();
+        self.hover_top = y < controls::TOP_H;
+        self.hover_bottom = y > h - controls::BOTTOM_H;
+        let over = self.hit(x, y);
+        self.hover_seek = match &over {
+            Some((r, Action::SeekBar)) => Some(r.along(x)),
+            _ => None,
+        };
+        match (self.drag, over) {
+            (Some(Drag::Seek), _) => {
+                if let Some((r, _)) = self.hits.iter().find(|(_, a)| *a == Action::SeekBar).cloned() {
+                    self.hover_seek = Some(r.along(x));
+                    if self.last_seek.elapsed() > Duration::from_millis(120) {
+                        self.seek_to(r.along(x), false);
+                    }
+                }
+            }
+            (Some(Drag::Volume), _) => {
+                if let Some((r, _)) = self.hits.iter().find(|(_, a)| *a == Action::VolumeBar).cloned() {
+                    self.set_volume(r.along(x));
+                }
+            }
+            _ => {}
+        }
+        self.paint(false);
+    }
+
+    fn mouse_pressed(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let (x, y) = self.rel(ev.position);
+        match self.hit(x, y) {
+            Some((rect, action)) => self.act(action, rect, x, window, cx),
+            None if self.menu.is_some() => {
+                // A click anywhere else puts the menu away.
+                self.menu = None;
+                self.paint(true);
+            }
+            None if ev.click_count >= 2 => self.toggle_fullscreen(window, cx),
+            None => {
+                let _ = self.mpv.command(&["cycle", "pause"]);
+            }
+        }
+    }
+
+    fn mouse_released(&mut self, ev: &MouseUpEvent) {
+        let (x, _) = self.rel(ev.position);
+        if self.drag == Some(Drag::Seek) {
+            // The drag was quick and rough. Land exactly where it was let go.
+            if let Some((r, _)) = self.hits.iter().find(|(_, a)| *a == Action::SeekBar).cloned() {
+                self.seek_to(r.along(x), true);
+            }
+        }
+        self.drag = None;
+        self.paint(true);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -347,6 +592,11 @@ impl Watch {
     fn finish(&mut self, cx: &mut Context<Self>) {
         self.save(cx);
         cx.emit(WatchEvent::Done);
+    }
+
+    fn next(&mut self, cx: &mut Context<Self>) {
+        self.save(cx);
+        cx.emit(WatchEvent::Next(self.episode.url.clone()));
     }
 
     fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -371,7 +621,10 @@ impl Watch {
         }
         match k.key.as_str() {
             "escape" => {
-                if self.fullscreen {
+                if self.menu.is_some() {
+                    self.menu = None;
+                    self.paint(true);
+                } else if self.fullscreen {
                     self.toggle_fullscreen(window, cx);
                 } else {
                     self.leave(window, cx);
@@ -395,6 +648,7 @@ impl Watch {
                     _ => k.key_char.as_deref().unwrap_or(key),
                 };
                 let _ = self.mpv.command(&["keypress", name]);
+                self.flash();
             }
         }
     }
@@ -417,44 +671,20 @@ impl Drop for Watch {
 impl gpui::Render for Watch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (surface, origin, size, redraw, pending) = (self.surface.clone(), self.origin.clone(), self.size.clone(), self.redraw.clone(), self.pending.clone());
-        // The whole window is the video. Its top bar is drawn into the picture and shows while the mouse moves.
+        // The whole window is the video, and the controls are drawn into the picture.
         div()
             .id("anime-watch")
             .size_full()
             .bg(rgb(0x000000))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
-                this.mouse(ev.position);
-                // The bar belongs to the top edge: it comes when the pointer reaches it and goes when the pointer leaves.
-                let y = f32::from(ev.position.y) - this.origin.get().1;
-                this.hover_top = y < BAR_H;
-                if this.hover_top {
-                    if this.bar_shown {
-                        this.last_move = Instant::now();
-                    } else {
-                        this.show_bar();
-                    }
-                } else if this.bar_shown && this.error.is_none() && y > BAR_H + 24. {
-                    this.hide_bar();
-                }
-            }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                this.focus.focus(window, cx);
-                if this.on_back(ev.position) {
-                    this.leave(window, cx);
-                    return;
-                }
-                this.mouse(ev.position);
-                let _ = this.mpv.command(&["keydown", "MBTN_LEFT"]);
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| {
-                this.mouse(ev.position);
-                let _ = this.mpv.command(&["keyup", "MBTN_LEFT"]);
-            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.mouse_moved(ev.position)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.mouse_pressed(ev, window, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| this.mouse_released(ev)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
                 let up = ev.delta.pixel_delta(px(1.)).y > px(0.);
                 let _ = this.mpv.command(&["keypress", if up { "WHEEL_UP" } else { "WHEEL_DOWN" }]);
+                this.flash();
             }))
             // The video is drawn into a view over this area. The view passes the mouse through, so it arrives here.
             .child(
@@ -471,19 +701,5 @@ impl gpui::Render for Watch {
                 )
                 .size_full(),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_bar_text_cant_inject_ass_tags() {
-        let ass = bar_overlay("Show {\\an9} · Episode 1", 1280., 720.);
-        // The fade's bands, the Back button and the title, and the title's own braces and backslash are gone.
-        assert_eq!(ass.lines().count(), BANDS as usize + 2);
-        let title = ass.lines().last().unwrap().rsplit_once('}').unwrap().1;
-        assert_eq!(title, "Show   an9  · Episode 1");
     }
 }

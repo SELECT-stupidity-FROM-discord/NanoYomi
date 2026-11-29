@@ -3,6 +3,7 @@
 
 mod browse;
 mod catalog;
+mod controls;
 mod db;
 mod library;
 mod mpv;
@@ -307,11 +308,16 @@ impl AnimeApp {
 
     /// Puts the built-in player over the window, or shows why it couldn't start.
     fn open_player(&mut self, playback: player::Playback, show: &Show, episode: &store::Episode, store: Entity<AnimeStore>, window: &mut Window, cx: &mut Context<Self>) {
-        match watch::Watch::open(playback, show, episode, store, window, cx) {
+        let has_next = show.episodes.iter().position(|e| e.url == episode.url).is_some_and(|i| i + 1 < show.episodes.len());
+        match watch::Watch::open(playback, show, episode, has_next, store, window, cx) {
             Ok(view) => {
-                let sub = cx.subscribe_in(&view, window, |this, _, _: &watch::WatchEvent, window, cx| {
+                let (source, show_url) = (show.source.clone(), show.url.clone());
+                let sub = cx.subscribe_in(&view, window, move |this, _, ev: &watch::WatchEvent, window, cx| {
                     this.watching = None;
                     this.focus.focus(window, cx);
+                    if let watch::WatchEvent::Next(current) = ev {
+                        this.watch_after(&source, &show_url, current, window, cx);
+                    }
                     cx.notify();
                 });
                 self.notice = None;
@@ -320,6 +326,13 @@ impl AnimeApp {
             Err(e) => self.notice = Some(format!("The built-in player couldn't start: {e}").into()),
         }
         cx.notify();
+    }
+
+    /// Plays the episode after `current`, when the viewer asks for it.
+    fn watch_after(&mut self, source: &str, show_url: &str, current: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(show) = self.store.read(cx).get(source, show_url).cloned() else { return };
+        let Some(i) = show.episodes.iter().position(|e| e.url == current) else { return };
+        self.watch(show, i + 1, window, cx);
     }
 
     fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
