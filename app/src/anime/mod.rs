@@ -26,7 +26,7 @@ use crate::store::Store;
 use crate::{ACCENT, ACCENT_TEXT, CJK, FAINT, HOVER, LINE, MUTED, RULE, TEXT, Source, u};
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, rgb,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, prelude::FluentBuilder, rgb,
 };
 use registry::Registry;
 use serde_json::{Value, json};
@@ -145,6 +145,7 @@ pub struct AnimeApp {
     registry: Entity<Registry>,
     main: Entity<Store>,
     cache: Entity<ImageCache>,
+    icons: crate::covers::Covers,
     screen: Screen,
     library: Entity<library::Library>,
     browse: Entity<browse::Browse>,
@@ -202,7 +203,7 @@ impl AnimeApp {
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&main, |_, _, cx| cx.notify()),
         ];
-        AnimeApp { store, registry, main, cache, screen: Screen::Library, library, browse, catalog: None, settings: None, show: None, closing: None, panel_moves: 0, sidebar_moves: 0, was_narrow: None, palette: None, notice: None, watching: None, focus, _subs: subs }
+        AnimeApp { store, registry, main, cache, icons: Default::default(), screen: Screen::Library, library, browse, catalog: None, settings: None, show: None, closing: None, panel_moves: 0, sidebar_moves: 0, was_narrow: None, palette: None, notice: None, watching: None, focus, _subs: subs }
     }
 
     fn close_show(&mut self, cx: &mut Context<Self>) {
@@ -375,15 +376,25 @@ impl AnimeApp {
             item(en, ja(jp, on, narrow), en.into(), on, narrow).on_click(cx.listener(move |this, _, _, cx| this.go(screen, cx)))
         };
         let ids: Vec<String> = installed.iter().map(|e| e.id.clone()).collect();
-        let rows: Vec<_> = installed
+        let icon_urls: std::collections::HashMap<String, String> = self.registry.read(cx).index.iter().flat_map(|i| i.iter()).map(|e| (e.pkg.clone(), e.icon_url.clone())).collect();
+        let icons: Vec<_> = installed
             .iter()
             .map(|e| {
+                let url = icon_urls.get(&e.pkg).filter(|u| !u.is_empty());
+                self.icons.get(&self.cache, Some(Fetch::Icon), url.map(String::as_str), |a: &mut AnimeApp| &mut a.icons, cx)
+            })
+            .collect();
+        let rows: Vec<_> = installed
+            .iter()
+            .zip(icons)
+            .map(|(e, icon)| {
                 let on = browsing && current.as_deref() == Some(e.id.as_str());
                 let initial = e.name.chars().next().unwrap_or('?').to_uppercase().to_string();
                 let short = div()
                     .flex_none()
                     .size(u(if narrow { 24. } else { 18. }))
                     .rounded(u(if narrow { 12. } else { 5. }))
+                    .overflow_hidden()
                     .border_1()
                     .border_color(rgb(if on { ACCENT } else { LINE }))
                     .flex()
@@ -392,7 +403,10 @@ impl AnimeApp {
                     .text_size(u(if narrow { 11. } else { 10. }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if on { TEXT } else { MUTED }))
-                    .child(initial)
+                    .map(|d| match icon {
+                        Some(image) => d.child(gpui::img(image).size_full().object_fit(gpui::ObjectFit::Cover)),
+                        None => d.child(initial),
+                    })
                     .into_any_element();
                 let lang = e.lang.as_str();
                 let name: SharedString = if lang.is_empty() || lang == "en" || lang == "all" { e.name.clone() } else { format!("{} · {lang}", e.name) }.into();
