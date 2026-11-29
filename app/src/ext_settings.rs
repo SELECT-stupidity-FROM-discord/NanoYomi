@@ -3,7 +3,6 @@
 
 use crate::catalog::{chip, small_button};
 use crate::input::{InputEvent, TextInput};
-use crate::store::Store;
 use crate::{ACCENT_TEXT, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, u};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -18,7 +17,8 @@ pub struct ExtSettings {
     /// One per language the extension offers. Each keeps its own settings.
     sources: Vec<Source>,
     picked: usize,
-    store: Entity<Store>,
+    /// Saves the languages chosen for the extension, so each side keeps its own.
+    save: std::rc::Rc<dyn Fn(&str, Vec<String>, &mut gpui::App)>,
     pkg: String,
     shown: Vec<String>,
     prefs: Vec<Value>,
@@ -30,8 +30,8 @@ pub struct ExtSettings {
 impl EventEmitter<Close> for ExtSettings {}
 
 impl ExtSettings {
-    pub fn new(sources: Vec<Source>, shown: Vec<String>, pkg: String, store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        let mut this = ExtSettings { sources, picked: 0, store, pkg, shown, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), _subs: vec![] };
+    pub fn new(sources: Vec<Source>, shown: Vec<String>, pkg: String, save: std::rc::Rc<dyn Fn(&str, Vec<String>, &mut gpui::App)>, cx: &mut Context<Self>) -> Self {
+        let mut this = ExtSettings { sources, picked: 0, save, pkg, shown, prefs: vec![], status: "Loading…".into(), texts: HashMap::new(), _subs: vec![] };
         this.load(cx);
         this
     }
@@ -228,7 +228,7 @@ impl Render for ExtSettings {
                     if !langs.is_empty() {
                         this.shown = langs.clone();
                         let pkg = this.pkg.clone();
-                        this.store.update(cx, |s, cx| s.set_languages(&pkg, langs, cx));
+                        (this.save)(&pkg, langs, cx);
                         cx.notify();
                     }
                 })))

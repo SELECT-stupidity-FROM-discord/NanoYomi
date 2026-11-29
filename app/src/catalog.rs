@@ -224,7 +224,8 @@ impl Catalog {
         }
         let store = self.store.clone();
         let (pkg, shown) = (pkg.to_string(), enabled);
-        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, pkg, store, cx));
+        let save = std::rc::Rc::new(move |pkg: &str, langs: Vec<String>, cx: &mut gpui::App| store.update(cx, |s, cx| s.set_languages(pkg, langs, cx)));
+        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, pkg, save, cx));
         let sub = cx.subscribe(&view, |this, _, _: &crate::ext_settings::Close, cx| {
             this.settings = None;
             cx.notify();
