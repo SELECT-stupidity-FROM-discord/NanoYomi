@@ -18,9 +18,11 @@ public class View {
 
     public Context getContext() { return mContext; }
     public Resources getResources() { return mContext != null ? mContext.getResources() : Resources.getSystem(); }
-    public View findViewById(int id) { return null; }
+    public <T extends View> T findViewById(int id) { return null; }
     public View getRootView() { return this; }
-    public void setEnabled(boolean enabled) {}
+    private boolean enabled = true;
+    public boolean isEnabled() { return enabled; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
     public final ViewParent getParent() { return parent; }
 
     public void setLayoutParams(ViewGroup.LayoutParams params) { layoutParams = params; }

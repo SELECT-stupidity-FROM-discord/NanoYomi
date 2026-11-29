@@ -34,6 +34,25 @@ fun POST(
     cache: CacheControl = DEFAULT_CACHE_CONTROL,
 ): Request = Request.Builder().url(url).post(body).headers(headers).cacheControl(cache).build()
 
+suspend fun OkHttpClient.get(
+    url: String,
+    headers: Headers = DEFAULT_HEADERS,
+    cache: CacheControl = DEFAULT_CACHE_CONTROL,
+): okhttp3.Response = newCall(GET(url, headers, cache)).awaitSuccess()
+
+suspend fun OkHttpClient.get(
+    url: HttpUrl,
+    headers: Headers = DEFAULT_HEADERS,
+    cache: CacheControl = DEFAULT_CACHE_CONTROL,
+): okhttp3.Response = newCall(GET(url, headers, cache)).awaitSuccess()
+
+suspend fun OkHttpClient.post(
+    url: String,
+    headers: Headers = DEFAULT_HEADERS,
+    body: RequestBody = DEFAULT_BODY,
+    cache: CacheControl = DEFAULT_CACHE_CONTROL,
+): okhttp3.Response = newCall(POST(url, headers, body, cache)).awaitSuccess()
+
 class HttpException(val code: Int) : IllegalStateException("HTTP error $code")
 
 class NetworkHelper(context: Context) {
@@ -55,6 +74,13 @@ class NetworkHelper(context: Context) {
         .addNetworkInterceptor(userAgents) // last, so it wins over whatever the extension set
         .cookieJar(cookieJar)
         .build()
+
+    /** Aniyomi extensions fetch this even though it's deprecated: the regular client handles Cloudflare. */
+    @Deprecated("The regular client handles Cloudflare by default")
+    val cloudflareClient: OkHttpClient = client
+
+    /** Aniyomi's headersBuilder calls this for the default User-Agent. */
+    fun defaultUserAgentProvider(): String = USER_AGENT
 
     companion object {
         const val USER_AGENT =
@@ -181,7 +207,9 @@ class HostCookieJar(private val file: File) : okhttp3.CookieJar {
 }
 
 class JavaScriptEngine(context: Context) {
-    // No JS engine bundled. Rhino (about 1.3 MB) if an extension ever needs evaluate().
+    @Suppress("UNCHECKED_CAST")
     suspend fun <T> evaluate(script: String): T =
-        throw UnsupportedOperationException("JavaScriptEngine is not available in this host")
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            app.cash.quickjs.QuickJs.create().use { it.evaluate(script) as T }
+        }
 }

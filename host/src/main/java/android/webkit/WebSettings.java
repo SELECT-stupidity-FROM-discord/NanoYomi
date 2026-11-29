@@ -32,6 +32,7 @@ public class WebSettings {
     public synchronized int getCacheMode() { return cacheMode; }
     public synchronized void setCacheMode(int mode) { cacheMode = mode; }
     public void setDatabaseEnabled(boolean v) {}
+    public boolean getDatabaseEnabled() { return false; }
     public void setMixedContentMode(int mode) {}
     public void setMediaPlaybackRequiresUserGesture(boolean v) {}
     public void setJavaScriptCanOpenWindowsAutomatically(boolean v) {}

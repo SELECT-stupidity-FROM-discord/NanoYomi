@@ -110,7 +110,7 @@ object WebViews {
                         override fun getMethod() = method
                         override fun getRequestHeaders(): Map<String, String> = emptyMap()
                     }
-                    val response = runCatching { v.getWebViewClient().shouldInterceptRequest(v, request) }
+                    val response = runCatching { v.webViewClient.shouldInterceptRequest(v, request) }
                         .onFailure { System.err.println("shouldInterceptRequest: $it") }
                         .getOrNull()
                     // Only fetch() waits for an answer. Tell it to go ahead or use this response.
@@ -129,7 +129,7 @@ object WebViews {
                 main.post {
                     if (v.destroyed) return@post
                     val crashed = msg["crashed"]?.jsonPrimitive?.booleanOrNull ?: true
-                    v.getWebViewClient().onRenderProcessGone(v, object : RenderProcessGoneDetail() {
+                    v.webViewClient.onRenderProcessGone(v, object : RenderProcessGoneDetail() {
                         override fun didCrash() = crashed
                         override fun rendererPriorityAtExit() = 0
                     })

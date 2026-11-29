@@ -20,6 +20,7 @@ public class Uri {
 
     public static Uri parse(String s) { return new Uri(s); }
     public static String encode(String s) { return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20"); }
+    public static Uri fromFile(java.io.File file) { return new Uri("file://" + file.getAbsolutePath()); }
 
     public String getScheme() { return u == null ? null : u.getScheme(); }
     public String getHost() { return u == null ? null : u.getHost(); }

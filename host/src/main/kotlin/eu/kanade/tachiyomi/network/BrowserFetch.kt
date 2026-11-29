@@ -68,7 +68,7 @@ object BrowserFetch {
         @Volatile var asked = false
 
         init {
-            view.getSettings().setUserAgentString(Injekt.get<NetworkHelper>().userAgents.forHost(host) ?: NetworkHelper.USER_AGENT)
+            view.settings.setUserAgentString(Injekt.get<NetworkHelper>().userAgents.forHost(host) ?: NetworkHelper.USER_AGENT)
             view.addJavascriptInterface(Bridge(), "NanoFetch")
             view.loadUrl(start)
             Thread {

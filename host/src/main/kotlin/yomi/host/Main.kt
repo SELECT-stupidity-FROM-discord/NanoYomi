@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.network.awaitSuccess
 import okio.buffer
 import okio.sink
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import uy.kohesive.injekt.api.get
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.Source
@@ -114,60 +115,121 @@ fun main(args: Array<String>) {
     kotlin.system.exitProcess(0)
 }
 
-private val PKG_RE = Regex("""package="([^"]+)"""")
-private val ENTRY_RE = Regex("""android:name="tachiyomi\.extension\.class"\s+android:value="([^"]+)"""")
 
 class Host {
-    private val sources = ConcurrentHashMap<String, Source>()
+    /** Manga `Source`s and anime `AnimeSource`s, keyed by id as a decimal string. */
+    private val sources = ConcurrentHashMap<String, Any>()
     private val instantiateLock = Any()
+    private val httpServers = ConcurrentHashMap<Long, eu.kanade.tachiyomi.animesource.model.HttpServer>()
 
     suspend fun handle(req: JsonObject): JsonElement {
         fun str(k: String) = req[k]?.jsonPrimitive?.content ?: throw IllegalArgumentException("missing '$k'")
-        fun source() = sources[str("source")] ?: throw IllegalArgumentException("unknown source ${str("source")}")
+        fun source(): Any = sources[str("source")] ?: throw IllegalArgumentException("unknown source ${str("source")}")
         fun page() = req["page"]?.jsonPrimitive?.int ?: 1
 
         return when (str("op")) {
-            "load" -> JsonArray(load(File(str("jar")), str("signingKey")).map { it.toJson() })
-            "popular" -> source().getPopularManga(page()).toJson()
-            "latest" -> source().getLatestUpdates(page()).toJson()
-            "filters" -> source().getFilterList().toJson()
-            // Filters come back in the shape "filters" returned and are applied to a fresh list.
-            "search" -> source().let { src ->
-                val filters = src.getFilterList()
-                (req["filters"] as? JsonArray)?.let { filters.applyJson(it) }
-                val query = req["query"]?.jsonPrimitive?.content ?: ""
-                val found = src.getSearchManga(page(), query, filters)
-                // Sites keep titles with a straight or a curly apostrophe, so try the other when nothing matches.
-                otherApostrophe(query)?.takeIf { page() == 1 && found.mangas.isEmpty() }?.let { src.getSearchManga(1, it, filters) } ?: found
-            }.toJson()
-            "update" -> {
-                val input = mangaFrom(req["manga"]!!.jsonObject)
-                val u = source().getMangaUpdate(
-                    input,
-                    req["chapters"]?.jsonArray?.map { chapterFrom(it.jsonObject) } ?: emptyList(),
-                    req["needsDetails"]?.jsonPrimitive?.booleanOrNull ?: true,
-                    req["needsChapters"]?.jsonPrimitive?.booleanOrNull ?: true,
-                )
-                buildJsonObject {
-                    // Like Mihon, keep the series' own URL and title when the details leave them out.
-                    if (runCatching { u.manga.url }.isFailure) u.manga.url = input.url
-                    if (runCatching { u.manga.title }.isFailure) u.manga.title = input.title
-                    put("manga", u.manga.toJson())
-                    put("chapters", JsonArray(u.chapters.map { it.toJson() }))
-                }
+            "load" -> JsonArray(load(File(str("jar")), str("signingKey")).map { sourceJson(it) })
+            "popular" -> when (val src = source()) {
+                is eu.kanade.tachiyomi.animesource.AnimeSource ->
+                    AnimesPageToJson(src.getPopularAnime(page()))
+                is Source -> src.getPopularManga(page()).toJson()
+                else -> throw IllegalArgumentException("unknown source kind")
             }
-            "pages" -> JsonArray(source().getPageList(chapterFrom(req["chapter"]!!.jsonObject)).map { it.toJson() })
+            "latest" -> when (val src = source()) {
+                is eu.kanade.tachiyomi.animesource.AnimeSource ->
+                    AnimesPageToJson(src.getLatestUpdates(page()))
+                is Source -> src.getLatestUpdates(page()).toJson()
+                else -> throw IllegalArgumentException("unknown source kind")
+            }
+            "filters" -> when (val src = source()) {
+                is eu.kanade.tachiyomi.animesource.AnimeSource -> src.getFilterList().toJson()
+                is Source -> src.getFilterList().toJson()
+                else -> throw IllegalArgumentException("unknown source kind")
+            }
+            // Filters come back in the shape "filters" returned and are applied to a fresh list.
+            "search" -> when (val src = source()) {
+                is eu.kanade.tachiyomi.animesource.AnimeSource -> {
+                    val filters = src.getFilterList()
+                    (req["filters"] as? JsonArray)?.let { filters.applyJson(it) }
+                    val query = req["query"]?.jsonPrimitive?.content ?: ""
+                    val found = src.getSearchAnime(page(), query, filters)
+                    // Sites keep titles with a straight or a curly apostrophe, so try the other when nothing matches.
+                    val retried = otherApostrophe(query)?.takeIf { page() == 1 && found.animes.isEmpty() }
+                        ?.let { src.getSearchAnime(1, it, filters) } ?: found
+                    AnimesPageToJson(retried)
+                }
+                is Source -> {
+                    val filters = src.getFilterList()
+                    (req["filters"] as? JsonArray)?.let { filters.applyJson(it) }
+                    val query = req["query"]?.jsonPrimitive?.content ?: ""
+                    val found = src.getSearchManga(page(), query, filters)
+                    // Sites keep titles with a straight or a curly apostrophe, so try the other when nothing matches.
+                    val retried = otherApostrophe(query)?.takeIf { page() == 1 && found.mangas.isEmpty() }
+                        ?.let { src.getSearchManga(1, it, filters) } ?: found
+                    retried.toJson()
+                }
+                else -> throw IllegalArgumentException("unknown source kind")
+            }
+            "update" -> when (val src = source()) {
+                is eu.kanade.tachiyomi.animesource.AnimeSource -> {
+                    val input = animeFrom(req["manga"]!!.jsonObject)
+                    val existing = req["chapters"]?.jsonArray?.map { episodeFrom(it.jsonObject) } ?: emptyList()
+                    val needsDetails = req["needsDetails"]?.jsonPrimitive?.booleanOrNull ?: true
+                    val needsEpisodes = req["needsChapters"]?.jsonPrimitive?.booleanOrNull ?: true
+                    val (details, episodes) = fetchAnimeUpdate(src, input, existing, needsDetails, needsEpisodes)
+                    buildJsonObject {
+                        put("manga", AnimeSourceToJson(details))
+                        put("chapters", JsonArray(episodes.map { SEpisodeToJson(it) }))
+                    }
+                }
+                is Source -> {
+                    val input = mangaFrom(req["manga"]!!.jsonObject)
+                    val u = src.getMangaUpdate(
+                        input,
+                        req["chapters"]?.jsonArray?.map { chapterFrom(it.jsonObject) } ?: emptyList(),
+                        req["needsDetails"]?.jsonPrimitive?.booleanOrNull ?: true,
+                        req["needsChapters"]?.jsonPrimitive?.booleanOrNull ?: true,
+                    )
+                    buildJsonObject {
+                        // Like Mihon, keep the series' own URL and title when the details leave them out.
+                        if (runCatching { u.manga.url }.isFailure) u.manga.url = input.url
+                        if (runCatching { u.manga.title }.isFailure) u.manga.title = input.title
+                        put("manga", u.manga.toJson())
+                        put("chapters", JsonArray(u.chapters.map { it.toJson() }))
+                    }
+                }
+                else -> throw IllegalArgumentException("unknown source kind")
+            }
+            "pages" -> when (val src = source()) {
+                is Source -> JsonArray(src.getPageList(chapterFrom(req["chapter"]!!.jsonObject)).map { it.toJson() })
+                else -> throw IllegalArgumentException("anime sources have no pages; ask for videos")
+            }
+            // The playable links of an episode, with the headers a player needs to fetch them.
+            "videos" -> {
+                val src = source() as? eu.kanade.tachiyomi.animesource.AnimeSource
+                    ?: throw IllegalArgumentException("not an anime source")
+                val episode = episodeFrom(req["episode"]!!.jsonObject)
+                JsonArray(resolveEpisodeVideos(src, episode, httpServers).mapIndexed { i, v -> VideoToJson(v, i) })
+            }
             // Downloads through the source's client so its interceptors (decryption, auth) run, then replies with the file path.
             "download" -> {
-                val src = source() as? HttpSource ?: throw IllegalArgumentException("not an HttpSource")
-                val request = (req["page"] as? JsonObject)?.let { p ->
-                    val page = Page(p["index"]!!.jsonPrimitive.int, p.s("url") ?: "", p.s("imageUrl"))
-                    if (page.imageUrl == null) page.imageUrl = src.getImageUrl(page)
-                    src.hostImageRequest(page)
-                } ?: GET(str("url"), src.headers)
+                val (client, request) = when (val src = source()) {
+                    // Covers and page downloads for manga.
+                    is HttpSource -> {
+                        val request = (req["page"] as? JsonObject)?.let { p ->
+                            val page = Page(p["index"]!!.jsonPrimitive.int, p.s("url") ?: "", p.s("imageUrl"))
+                            if (page.imageUrl == null) page.imageUrl = src.getImageUrl(page)
+                            src.hostImageRequest(page)
+                        } ?: GET(str("url"), src.headers)
+                        src.client to request
+                    }
+                    // Anime sources only ever download covers here.
+                    is eu.kanade.tachiyomi.animesource.online.AnimeHttpSource -> src.client to GET(str("url"), src.headers)
+                    else -> throw IllegalArgumentException("not a network source")
+                }
                 val file = File.createTempFile("img", ".bin", downloadsDir())
                 try {
-                    src.client.newCall(request).awaitSuccess().use { res ->
+                    client.newCall(request).awaitSuccess().use { res ->
                         file.sink().buffer().use { it.writeAll(res.body.source()) }
                     }
                 } catch (e: Throwable) {
@@ -193,50 +255,80 @@ class Host {
             }
             "settings" -> settingsOf(source())
             "setSetting" -> setSetting(source(), str("key"), req["value"] ?: JsonNull)
-            "cookies" -> JsonArray(Injekt.get<NetworkHelper>().cookieJar.loadForRequest(str("url").toHttpUrl()).map { JsonPrimitive("${it.name}=${it.value}") })
+            "cookies" -> JsonArray(
+                str("url").toHttpUrlOrNull()
+                    ?.let { Injekt.get<NetworkHelper>().cookieJar.loadForRequest(it) }
+                    .orEmpty()
+                    .map { JsonPrimitive("${it.name}=${it.value}") },
+            )
             else -> throw IllegalArgumentException("unknown op")
         }
     }
 
-    /** Loads a jar after checking it's signed by [signingKey]. */
-    private fun load(jar: File, signingKey: String): List<Source> {
-        val manifest = JarFile(jar, true).use { jf ->
-            val signers = mutableSetOf<String>()
-            val seenCerts = HashSet<java.security.cert.Certificate>()
-            val buf = ByteArray(8192)
-            for (entry in jf.entries()) {
-                if (entry.isDirectory || entry.name.startsWith("META-INF/")) continue
-                jf.getInputStream(entry).use { while (it.read(buf) >= 0) {} } // reading verifies the entry's digest
-                val certs = entry.codeSigners?.map { it.signerCertPath.certificates.first() }
-                    ?: throw SecurityException("unsigned entry ${entry.name}")
-                for (cert in certs) {
-                    if (seenCerts.add(cert)) signers += sha256(cert.encoded)
+    private fun load(archive: File, signingKey: String): List<Any> {
+        val isApk = archive.name.endsWith(".apk", ignoreCase = true)
+        val manifest = if (isApk) {
+            ApkLoader.verifySignature(archive, signingKey)
+            ApkLoader.readManifest(archive)
+        } else {
+            val bytes = JarFile(archive, true).use { jf ->
+                val signers = mutableSetOf<String>()
+                val seenCerts = HashSet<java.security.cert.Certificate>()
+                val buf = ByteArray(8192)
+                for (entry in jf.entries()) {
+                    if (entry.isDirectory || entry.name.startsWith("META-INF/")) continue
+                    jf.getInputStream(entry).use { while (it.read(buf) >= 0) {} } // reading verifies the entry's digest
+                    val certs = entry.codeSigners?.map { it.signerCertPath.certificates.first() }
+                        ?: throw SecurityException("unsigned entry ${entry.name}")
+                    for (cert in certs) {
+                        if (seenCerts.add(cert)) signers += sha256(cert.encoded)
+                    }
                 }
+                if (signers != setOf(signingKey.lowercase())) throw SecurityException("signer $signers does not match $signingKey")
+                jf.getInputStream(jf.getEntry("AndroidManifest.xml") ?: throw IllegalArgumentException("no AndroidManifest.xml"))
+                    .use { it.readAllBytes() }
             }
-            if (signers != setOf(signingKey.lowercase())) throw SecurityException("signer $signers does not match $signingKey")
-            jf.getInputStream(jf.getEntry("AndroidManifest.xml") ?: throw IllegalArgumentException("no AndroidManifest.xml"))
-                .use { it.readAllBytes().toString(Charsets.UTF_8) }
+            ApkLoader.parseManifest(bytes)
         }
-        val pkg = PKG_RE.find(manifest)?.groupValues?.get(1)
-        val entry = ENTRY_RE.find(manifest)?.groupValues?.get(1)
-            ?: throw IllegalArgumentException("no tachiyomi.extension.class in manifest")
-        // One class loader per jar, never closed. Fine while updates need a restart.
+        val jar = if (isApk) ApkLoader.convertToJar(archive, Application().cacheDir) else ApkLoader.patchJar(archive, Application().cacheDir)
         val loader = URLClassLoader(arrayOf(jar.toURI().toURL()), Host::class.java.classLoader)
-        val list = synchronized(instantiateLock) {
-            entry.split(';').map { if (it.startsWith(".")) pkg + it else it }.flatMap { name ->
+        val list: List<Any> = synchronized(instantiateLock) {
+            manifest.classes.flatMap { name ->
                 when (val obj = loader.loadClass(name).getDeclaredConstructor().newInstance()) {
                     is SourceFactory -> obj.createSources()
-                    is Source -> listOf(obj)
+                    is Source -> listOf<Any>(obj)
+                    is eu.kanade.tachiyomi.animesource.AnimeSourceFactory -> obj.createSources()
+                    is eu.kanade.tachiyomi.animesource.AnimeSource -> listOf<Any>(obj)
                     else -> throw IllegalArgumentException("$name is not a Source")
                 }
             }
         }
-        list.forEach { sources[it.id.toString()] = it }
+        list.forEach { idOf(it)?.let { id -> sources[id.toString()] = it } }
         return list
     }
 
     private fun sha256(b: ByteArray) =
         java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b))
+}
+
+private fun idOf(source: Any): Long? = when (source) {
+    is Source -> source.id
+    is eu.kanade.tachiyomi.animesource.AnimeSource -> source.id
+    else -> null
+}
+
+/** A loaded source as JSON for the app. Anime sources carry an "anime" flag. */
+private fun sourceJson(source: Any): JsonElement = when (source) {
+    is eu.kanade.tachiyomi.animesource.AnimeSource -> buildJsonObject {
+        put("id", source.id.toString())
+        put("name", source.name)
+        put("anime", true)
+        put("lang", (source as? eu.kanade.tachiyomi.animesource.AnimeCatalogueSource)?.lang ?: "")
+        put("supportsLatest", source.supportsLatest)
+        (source as? eu.kanade.tachiyomi.animesource.online.AnimeHttpSource)?.let { put("baseUrl", it.baseUrl) }
+    }
+    is Source -> source.toJson()
+    else -> throw IllegalArgumentException("unknown source kind")
 }
 
 private fun downloadsDir() = File(Application().cacheDir, "downloads").apply { mkdirs() }

@@ -8,6 +8,8 @@ import androidx.preference.MultiSelectListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.TwoStatePreference
+import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
 import kotlinx.serialization.json.JsonArray
@@ -20,20 +22,31 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
-/** Where Mihon keeps a source's settings, so extensions read the same file whichever way it was written. */
-private fun prefs(source: Source) = Application().getSharedPreferences("source_${source.id}", Context.MODE_PRIVATE)
+/** Where Mihon and Aniyomi keep a source's settings, so extensions read the same file whichever way it was written. */
+private fun prefs(source: Any): android.content.SharedPreferences {
+    val id = when (source) {
+        is Source -> source.id
+        is AnimeSource -> source.id
+        else -> throw IllegalArgumentException("unknown source kind")
+    }
+    return Application().getSharedPreferences("source_$id", Context.MODE_PRIVATE)
+}
 
 /** Builds the extension's settings screen fresh, so it reflects what's saved now. */
-private fun screen(source: Source): List<Preference> {
+private fun screen(source: Any): List<Preference> {
     val screen = PreferenceScreen(Application())
-    (source as? ConfigurableSource)?.setupPreferenceScreen(screen) ?: return emptyList()
+    when (source) {
+        is ConfigurableSource -> source.setupPreferenceScreen(screen)
+        is ConfigurableAnimeSource -> source.setupPreferenceScreen(screen)
+        else -> return emptyList()
+    }
     return screen.hostPreferences().filter { it.key != null && it.hostVisible() }
 }
 
 private fun strings(a: Array<CharSequence>) = JsonArray(a.map { JsonPrimitive(it.toString()) })
 
 /** The source's settings and their current values, for the app to draw. */
-fun settingsOf(source: Source): JsonElement {
+fun settingsOf(source: Any): JsonElement {
     val p = prefs(source)
     return JsonArray(screen(source).map { pref ->
         val key = pref.key
@@ -76,7 +89,7 @@ fun settingsOf(source: Source): JsonElement {
 }
 
 /** Saves one setting the way the extension's own screen would, after asking its change listener. */
-fun setSetting(source: Source, key: String, value: JsonElement): JsonElement {
+fun setSetting(source: Any, key: String, value: JsonElement): JsonElement {
     val pref = screen(source).firstOrNull { it.key == key } ?: throw IllegalArgumentException("no setting $key")
     val newValue: Any = when (pref) {
         is TwoStatePreference -> value.jsonPrimitive.booleanOrNull ?: throw IllegalArgumentException("expected true or false")

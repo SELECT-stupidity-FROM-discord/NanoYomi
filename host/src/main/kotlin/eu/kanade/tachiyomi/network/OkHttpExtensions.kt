@@ -26,3 +26,34 @@ suspend fun Call.awaitSuccess(): Response {
     }
     return response
 }
+
+// The anime side of the house speaks RxJava (extensions-lib 14), so bridge calls into observables.
+
+fun Call.asObservable(): rx.Observable<Response> = rx.Observable.create { sub ->
+    if (sub.isUnsubscribed) return@create
+    enqueue(
+        object : okhttp3.Callback {
+            override fun onResponse(call: Call, response: Response) {
+                if (sub.isUnsubscribed) {
+                    response.close()
+                    return
+                }
+                sub.onNext(response)
+                if (!sub.isUnsubscribed) sub.onCompleted()
+            }
+            override fun onFailure(call: Call, e: java.io.IOException) {
+                if (sub.isUnsubscribed) return
+                sub.onError(e)
+            }
+        },
+    )
+    sub.add(rx.subscriptions.Subscriptions.create { cancel() })
+}
+
+fun Call.asObservableSuccess(): rx.Observable<Response> = asObservable().map { res ->
+    if (!res.isSuccessful) {
+        res.close()
+        throw HttpException(res.code)
+    }
+    res
+}

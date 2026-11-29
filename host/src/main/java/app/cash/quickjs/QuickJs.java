@@ -21,7 +21,29 @@ public final class QuickJs implements java.io.Closeable {
 
     private QuickJs() {
         Context cx = enter();
-        try { scope = cx.initStandardObjects(); } finally { Context.exit(); }
+        try {
+            scope = cx.initStandardObjects();
+            ScriptableObject.putProperty(scope, "_b64", Context.javaToJS(new Base64Bridge(), scope));
+            cx.evaluateString(
+                scope,
+                "function atob(s){return String(_b64.decode(String(s)));}" +
+                    "function btoa(s){return String(_b64.encode(String(s)));}",
+                "<init>",
+                1,
+                null
+            );
+        } finally { Context.exit(); }
+    }
+
+    public static final class Base64Bridge {
+        public String decode(String s) {
+            byte[] decoded = java.util.Base64.getDecoder().decode(s.replaceAll("\\s+", ""));
+            return new String(decoded, StandardCharsets.ISO_8859_1);
+        }
+
+        public String encode(String s) {
+            return java.util.Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.ISO_8859_1));
+        }
     }
 
     public static QuickJs create() { return new QuickJs(); }

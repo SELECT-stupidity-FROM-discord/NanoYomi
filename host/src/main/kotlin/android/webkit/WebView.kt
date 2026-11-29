@@ -14,8 +14,10 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Android's WebView, backed by a hidden WebKit view in Nano. shouldInterceptRequest is never called. */
 open class WebView(context: Context?) : ViewGroup(context) {
     internal val id: Int = WebViews.register(this)
-    private val settings = WebSettings()
-    private var client: WebViewClient = WebViewClient()
+    private val backingSettings = WebSettings()
+    // Extensions write `webview.webViewClient = ...`; the Kotlin var's accessors keep the
+    // Java-style call sites (getWebViewClient/setWebViewClient) compiling.
+    open var webViewClient: WebViewClient = WebViewClient()
     private var chromeClient: WebChromeClient? = null
     internal val interfaces = ConcurrentHashMap<String, Any>()
     internal val listeners = ConcurrentHashMap<String, Pair<List<String>, InvocationHandler>>()
@@ -31,9 +33,9 @@ open class WebView(context: Context?) : ViewGroup(context) {
         }
     }
 
-    open fun getSettings(): WebSettings = settings
-    open fun setWebViewClient(client: WebViewClient) { this.client = client }
-    open fun getWebViewClient(): WebViewClient = client
+    // Extensions write `webview.settings.javaScriptEnabled = true`; a Kotlin property keeps
+    // that working while the Java-style getSettings() call sites still compile.
+    open val settings: WebSettings get() = backingSettings
     open fun setWebChromeClient(client: WebChromeClient?) { chromeClient = client }
     open fun getWebChromeClient(): WebChromeClient? = chromeClient
     open fun getUrl(): String? = url
@@ -43,8 +45,8 @@ open class WebView(context: Context?) : ViewGroup(context) {
 
     /** User agent and image blocking apply from the next load, as on Android. */
     private fun syncSettings() {
-        val ua = settings.userAgentString
-        val images = !settings.imagesBlocked()
+        val ua = backingSettings.userAgentString
+        val images = !backingSettings.imagesBlocked()
         val key = "$ua|$images"
         if (key == sentSettings) return
         sentSettings = key
@@ -153,8 +155,8 @@ open class WebView(context: Context?) : ViewGroup(context) {
         WebViews.send("addListener", id) { put("name", name) }
     }
 
-    internal fun onPageStarted(url: String) { this.url = url; client.onPageStarted(this, url, null) }
-    internal fun onPageFinished(url: String) { this.url = url; client.onPageFinished(this, url) }
+    internal fun onPageStarted(url: String) { this.url = url; webViewClient.onPageStarted(this, url, null) }
+    internal fun onPageFinished(url: String) { this.url = url; webViewClient.onPageFinished(this, url) }
     internal fun onConsole(message: ConsoleMessage) {
         if (chromeClient?.onConsoleMessage(message) != true) android.util.Log.d("WebView", message.message())
     }

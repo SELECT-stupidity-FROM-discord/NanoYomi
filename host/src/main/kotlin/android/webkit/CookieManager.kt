@@ -9,16 +9,23 @@ import uy.kohesive.injekt.api.get
 open class CookieManager {
     private val jar get() = Injekt.get<NetworkHelper>().cookieJar
 
-    open fun getCookie(url: String): String? {
-        val u = url.toHttpUrlOrNull() ?: return null
+    private fun parseUrl(url: String?): okhttp3.HttpUrl? {
+        if (url.isNullOrBlank()) return null
+        return url.toHttpUrlOrNull() ?: "https://$url".toHttpUrlOrNull()
+    }
+
+    open fun getCookie(url: String?): String? {
+        val u = parseUrl(url) ?: return null
         return jar.loadForRequest(u).joinToString("; ") { "${it.name}=${it.value}" }.ifEmpty { null }
     }
 
-    open fun setCookie(url: String, value: String) {
-        url.toHttpUrlOrNull()?.let { jar.add(it, listOf(value)) }
+    open fun setCookie(url: String?, value: String?) {
+        if (value.isNullOrBlank()) return
+        val u = parseUrl(url) ?: return
+        runCatching { jar.add(u, listOf(value)) }
     }
 
-    open fun setCookie(url: String, value: String, callback: ValueCallback<Boolean>?) {
+    open fun setCookie(url: String?, value: String?, callback: ValueCallback<Boolean>?) {
         setCookie(url, value)
         callback?.onReceiveValue(true)
     }
