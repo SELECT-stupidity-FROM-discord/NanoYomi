@@ -79,6 +79,11 @@ mod imp {
             true
         }
 
+        /// The view sits over everything, so it stays hidden until there is a picture and the window's own loading screen shows through.
+        pub fn set_hidden(&self, hidden: bool) {
+            self.view.setHidden(hidden);
+        }
+
         /// False while the window is minimized or fully covered, when drawing would only stall.
         pub fn visible(&self) -> bool {
             self.view.window().is_some_and(|w| !w.isMiniaturized() && w.occlusionState().contains(NSWindowOcclusionState::Visible))
@@ -139,6 +144,8 @@ mod imp {
         pub fn set_bounds(&self, _: f32, _: f32, _: f32, _: f32) -> bool {
             false
         }
+
+        pub fn set_hidden(&self, _: bool) {}
 
         pub fn visible(&self) -> bool {
             true

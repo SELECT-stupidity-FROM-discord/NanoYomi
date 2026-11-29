@@ -8,8 +8,9 @@ use super::store::{AnimeStore, Episode, Show};
 use super::surface::{GET_PROC, Surface};
 use futures::StreamExt;
 use futures::channel::mpsc;
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Animation, AnimationExt, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, ScrollEvent, SharedString, Styled, Task, Window, canvas, div, px, rgb,
 };
 use std::cell::Cell;
@@ -55,6 +56,8 @@ pub struct Watch {
     pending: Arc<AtomicBool>,
     /// A frame was dropped because the window was hidden, so draw again when it's back.
     skipped: bool,
+    /// True once playback has started. Until then the video view stays hidden and a loading screen shows.
+    ready: bool,
 
     // What the controls show, and where they can be clicked.
     hover_top: bool,
@@ -148,6 +151,7 @@ impl Watch {
     /// Starts mpv first, so a failure comes back as an error instead of a half-made screen.
     pub fn open(playback: Playback, show: &Show, episode: &Episode, has_next: bool, store: Entity<AnimeStore>, window: &mut Window, cx: &mut gpui::App) -> Result<Entity<Self>, String> {
         let surface = Rc::new(Surface::new(window)?);
+        surface.set_hidden(true);
         let mpv = Arc::new(Mpv::new()?);
         let resume = show.progress.as_ref().filter(|p| p.episode == episode.url && p.position > 0.).map_or(0., |p| p.position);
         let title = format!("{} · {}", show.title, episode.name);
@@ -211,6 +215,7 @@ impl Watch {
                 size: Rc::new(Cell::new((0., 0.))),
                 pending,
                 skipped: false,
+                ready: false,
                 hover_top: false,
                 hover_bottom: false,
                 hover_seek: None,
@@ -253,6 +258,15 @@ impl Watch {
             Event::Redraw => self.draw(),
             Event::Property { name, value } => match (name.as_str(), value) {
                 ("time-pos", Value::Double(t)) => {
+                    if !self.ready {
+                        // The first tick means there is a picture, so the video view can come out from behind the loading screen.
+                        self.ready = true;
+                        self.surface.set_hidden(false);
+                        if !self.pending.swap(true, Ordering::AcqRel) {
+                            let _ = self.redraw.unbounded_send(Event::Redraw);
+                        }
+                        cx.notify();
+                    }
                     self.position = t;
                     if self.saved_at.elapsed() >= SAVE_EVERY {
                         self.save(cx);
@@ -524,6 +538,9 @@ impl Watch {
     }
 
     fn mouse_moved(&mut self, p: Point<Pixels>) {
+        if !self.ready {
+            return;
+        }
         let (x, y) = self.rel(p);
         let (_, h) = self.size.get();
         if std::env::var_os("NANO_DEBUG_PLAYER").is_some() {
@@ -560,6 +577,9 @@ impl Watch {
 
     fn mouse_pressed(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        if !self.ready {
+            return;
+        }
         let (x, y) = self.rel(ev.position);
         match self.hit(x, y) {
             Some((rect, action)) => self.act(action, rect, x, window, cx),
@@ -706,5 +726,48 @@ impl gpui::Render for Watch {
                 )
                 .size_full(),
             )
+            // Until playback starts the video view is hidden, and this is what shows in its place.
+            .when(!self.ready, |d| {
+                let error = self.error.clone();
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(rgb(crate::BG))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(crate::u(18.))
+                        .text_color(rgb(crate::TEXT))
+                        .when_some(error.clone(), |d, e| d.child(div().max_w(crate::u(520.)).text_center().text_color(rgb(crate::MUTED)).child(e)))
+                        .when(error.is_none(), |d| {
+                            d.child(
+                                gpui::svg()
+                                    .path("icons/spinner.svg")
+                                    .flex_none()
+                                    .size(crate::u(44.))
+                                    .text_color(rgb(crate::ACCENT))
+                                    .with_animation("watch-spinner", Animation::new(Duration::from_millis(900)).repeat(), |s, t| s.with_transformation(gpui::Transformation::rotate(gpui::radians(t * std::f32::consts::TAU)))),
+                            )
+                            .child(div().text_color(rgb(crate::MUTED)).child("Loading source…"))
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top(crate::u(26.))
+                                .left(crate::u(controls::BACK_X))
+                                .text_color(rgb(crate::BODY))
+                                .child("\u{2039}  Back")
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.leave(window, cx);
+                                })),
+                        ),
+                )
+            })
     }
 }
