@@ -13,7 +13,7 @@ mod imp {
     use crate::anime::mpv::ProcFn;
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
-    use objc2_app_kit::{NSOpenGLContext, NSOpenGLPixelFormat, NSView};
+    use objc2_app_kit::{NSOpenGLContext, NSOpenGLPixelFormat, NSView, NSWindowOcclusionState};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::{CStr, c_char, c_void};
@@ -58,6 +58,9 @@ mod imp {
             let format = unsafe { NSOpenGLPixelFormat::initWithAttributes(mtm.alloc::<NSOpenGLPixelFormat>(), NonNull::new(attributes.as_mut_ptr()).ok_or("no pixel format")?) }.ok_or("this Mac has no usable OpenGL")?;
             let gl = NSOpenGLContext::initWithFormat_shareContext(mtm.alloc::<NSOpenGLContext>(), &format, None).ok_or("OpenGL wouldn't start")?;
             gl.setView(Some(&view), mtm);
+            // Never wait for the screen to refresh when swapping: mpv paces the frames itself, and a hidden window would block forever.
+            let interval: i32 = 0;
+            let _: () = unsafe { msg_send![&*gl, setValues: &interval as *const i32, forParameter: 222isize] };
             Ok(Surface { view, gl, mtm })
         }
 
@@ -74,6 +77,11 @@ mod imp {
             self.view.setFrame(frame);
             self.gl.update(self.mtm);
             true
+        }
+
+        /// False while the window is minimized or fully covered, when drawing would only stall.
+        pub fn visible(&self) -> bool {
+            self.view.window().is_some_and(|w| !w.isMiniaturized() && w.occlusionState().contains(NSWindowOcclusionState::Visible))
         }
 
         pub fn make_current(&self) {
@@ -130,6 +138,10 @@ mod imp {
 
         pub fn set_bounds(&self, _: f32, _: f32, _: f32, _: f32) -> bool {
             false
+        }
+
+        pub fn visible(&self) -> bool {
+            true
         }
 
         pub fn make_current(&self) {}

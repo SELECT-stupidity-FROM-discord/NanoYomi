@@ -5,13 +5,11 @@ use super::mpv::{Event, Kind, Mpv, Render, Value};
 use super::player::Playback;
 use super::store::{AnimeStore, Episode, Show};
 use super::surface::{GET_PROC, Surface};
-use crate::catalog::small_button;
-use crate::{ACCENT_TEXT, LINE, MUTED, TEXT, u};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Task, Window, canvas, div, px, rgb,
+    ParentElement, Pixels, Point, ScrollEvent, SharedString, Styled, Task, Window, canvas, div, px, rgb,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -20,6 +18,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How long the top bar stays after the mouse last moved.
+const BAR_STAYS: Duration = Duration::from_millis(2500);
+/// The top bar's height, and how far in its text starts so it clears the window's own buttons.
+const BAR_H: f32 = 96.;
+const BAR_X: f32 = 92.;
+/// The Back button's reach, in the same pixels.
+const BACK_W: f32 = 130.;
+
+/// ASS text for the top bar: a fading dark band, the Back button and the title. Sized in the player's own pixels.
+fn bar_overlay(title: &str, w: f32, h: f32) -> String {
+    let mut out = String::new();
+    // Six bands, dark at the top to clear at the bottom, since ASS has no gradient.
+    let bands = 6;
+    for i in 0..bands {
+        let (y0, y1) = (BAR_H * i as f32 / bands as f32, BAR_H * (i + 1) as f32 / bands as f32);
+        let alpha = 0x40 + (0xFF - 0x40) * i / bands;
+        out += &format!("{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\1a&H{alpha:02X}&\\p1}}m 0 {y0} l {w} {y0} {w} {y1} 0 {y1}{{\\p0}}\n");
+    }
+    // Braces and backslashes would be read as ASS tags.
+    let clean: String = title.chars().map(|c| if matches!(c, '{' | '}' | '\\' | '\n') { ' ' } else { c }).collect();
+    let text = BAR_X + 118.;
+    out += &format!("{{\\an7\\pos({BAR_X},34)\\fs28\\bord0\\shad1\\1c&HFFFFFF&}}\u{2039}  Back\n");
+    out += &format!("{{\\an7\\pos({text},34)\\fs28\\bord0\\shad1\\1c&HFFFFFF&\\1a&H30&\\clip({text},0,{},{h})}}{clean}", (w - 40.).max(text + 1.));
+    out
+}
 
 pub enum WatchEvent {
     /// The viewer left, or the episode ended.
@@ -37,6 +60,15 @@ pub struct Watch {
     redraw: mpsc::UnboundedSender<Event>,
     /// Where the video area starts in the window, for turning a mouse position into one in the video.
     origin: Rc<Cell<(f32, f32)>>,
+    /// The video area's size, which the top bar is drawn to.
+    size: Rc<Cell<(f32, f32)>>,
+    /// Set while a redraw is already queued, so a burst of frames doesn't pile up behind a slow one.
+    pending: Arc<AtomicBool>,
+    /// A frame was dropped because the window was hidden, so draw again when it's back.
+    skipped: bool,
+    bar_shown: bool,
+    bar_drawn: (i32, i32),
+    last_move: Instant,
     source: String,
     show_url: String,
     title: SharedString,
@@ -50,6 +82,7 @@ pub struct Watch {
     saved_at: Instant,
     focus: FocusHandle,
     _task: Task<()>,
+    _tick: Task<()>,
 }
 
 impl EventEmitter<WatchEvent> for Watch {}
@@ -102,10 +135,13 @@ impl Watch {
 
         let (tx, mut rx) = mpsc::unbounded();
         surface.make_current();
+        let pending = Arc::new(AtomicBool::new(false));
         let render = Render::new(&mpv, GET_PROC, {
-            let tx = tx.clone();
+            let (tx, pending) = (tx.clone(), pending.clone());
             move || {
-                let _ = tx.unbounded_send(Event::Redraw);
+                if !pending.swap(true, Ordering::AcqRel) {
+                    let _ = tx.unbounded_send(Event::Redraw);
+                }
             }
         })?;
         mpv.command(&["loadfile", &playback.url])?;
@@ -137,6 +173,13 @@ impl Watch {
             });
             let focus = cx.focus_handle();
             focus.focus(window, cx);
+            // The top bar goes away when the mouse has been still for a moment.
+            let tick = cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                if this.update(cx, |this: &mut Watch, _| this.tick()).is_err() {
+                    break;
+                }
+            });
             Watch {
                 mpv,
                 stop,
@@ -145,6 +188,12 @@ impl Watch {
                 render: Some(render),
                 redraw: tx,
                 origin: Rc::new(Cell::new((0., 0.))),
+                size: Rc::new(Cell::new((0., 0.))),
+                pending,
+                skipped: false,
+                bar_shown: false,
+                bar_drawn: (0, 0),
+                last_move: Instant::now(),
                 source,
                 show_url,
                 title: title.into(),
@@ -158,6 +207,7 @@ impl Watch {
                 saved_at: Instant::now(),
                 focus,
                 _task: task,
+                _tick: tick,
             }
         }))
     }
@@ -165,6 +215,7 @@ impl Watch {
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             Event::Redraw => self.draw(),
+            Event::FileLoaded => self.show_bar(),
             Event::Property { name, value } => match (name.as_str(), value) {
                 ("time-pos", Value::Double(t)) => {
                     self.position = t;
@@ -186,6 +237,7 @@ impl Watch {
             },
             Event::EndFile { error: true, .. } => {
                 self.error = Some("The video wouldn't play. Try another episode or a different source.".into());
+                self.show_bar();
                 cx.notify();
             }
             _ => {}
@@ -194,15 +246,79 @@ impl Watch {
 
     /// Draws mpv's latest frame, and its controls, into the video view.
     fn draw(&mut self) {
-        let Some(render) = &self.render else { return };
+        self.pending.store(false, Ordering::Release);
+        if self.render.is_none() {
+            return;
+        }
         self.surface.make_current();
+        // A minimized window can't be drawn to without stalling, so frames are taken and dropped until it's back.
+        if !self.surface.visible() {
+            if let Some(render) = &self.render {
+                render.frame_ready();
+                render.skip();
+            }
+            self.skipped = true;
+            return;
+        }
+        // The bar is drawn to the video's size, so it follows a resize.
+        let (lw, lh) = self.size.get();
+        if self.bar_shown && (lw as i32, lh as i32) != self.bar_drawn {
+            self.paint_bar();
+        }
         let (w, h) = self.surface.pixels();
         if w > 0 && h > 0 {
-            render.frame_ready();
-            render.draw(0, w, h);
-            self.surface.flush();
-            render.swapped();
+            if let Some(render) = &self.render {
+                render.frame_ready();
+                render.draw(0, w, h);
+                self.surface.flush();
+                render.swapped();
+            }
         }
+    }
+
+    fn bar_title(&self) -> String {
+        self.error.as_ref().map_or_else(|| self.title.to_string(), |e| e.to_string())
+    }
+
+    /// Draws the top bar into the picture, to the size the video area is now.
+    fn paint_bar(&mut self) {
+        let (w, h) = self.size.get();
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        self.bar_drawn = (w as i32, h as i32);
+        let _ = self.mpv.command(&["osd-overlay", "1", "ass-events", &bar_overlay(&self.bar_title(), w, h), &format!("{}", w as i32), &format!("{}", h as i32)]);
+    }
+
+    fn show_bar(&mut self) {
+        self.last_move = Instant::now();
+        self.bar_shown = true;
+        self.paint_bar();
+    }
+
+    fn hide_bar(&mut self) {
+        self.bar_shown = false;
+        let _ = self.mpv.command(&["osd-overlay", "1", "none", ""]);
+    }
+
+    /// Hides the bar once the mouse has rested, unless it's telling you something went wrong. Also redraws after a minimize.
+    fn tick(&mut self) {
+        if self.skipped && self.surface.visible() {
+            self.skipped = false;
+            if !self.pending.swap(true, Ordering::AcqRel) {
+                let _ = self.redraw.unbounded_send(Event::Redraw);
+            }
+        }
+        if self.bar_shown && self.error.is_none() && self.last_move.elapsed() > BAR_STAYS {
+            self.hide_bar();
+        }
+    }
+
+    /// True for a click on the bar's Back button, with the bar showing.
+    fn on_back(&self, p: Point<Pixels>) -> bool {
+        let (ox, oy) = self.origin.get();
+        let (x, y) = (f32::from(p.x) - ox, f32::from(p.y) - oy);
+        self.bar_shown && y < BAR_H && x > BAR_X - 12. && x < BAR_X + BACK_W
     }
 
     /// A position in the window as mpv wants it: real pixels from the video's top-left.
@@ -297,71 +413,67 @@ impl Drop for Watch {
 
 impl gpui::Render for Watch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (surface, origin, redraw) = (self.surface.clone(), self.origin.clone(), self.redraw.clone());
-        let bar = (!self.fullscreen).then(|| {
-            div()
-                .flex_none()
-                .h(u(56.))
-                .px(u(20.))
-                .flex()
-                .items_center()
-                .gap_3()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .child(small_button("watch-back", "Back", false).on_click(cx.listener(|this, _, window, cx| this.leave(window, cx))))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(u(14.))
-                        .text_color(rgb(if self.error.is_some() { ACCENT_TEXT } else { TEXT }))
-                        .child(self.error.clone().unwrap_or_else(|| self.title.clone())),
-                )
-                .child(div().text_size(u(12.)).text_color(rgb(MUTED)).child("F for fullscreen"))
-                .child(small_button("watch-full", "Fullscreen", false).on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))))
-        });
+        let (surface, origin, size, redraw, pending) = (self.surface.clone(), self.origin.clone(), self.size.clone(), self.redraw.clone(), self.pending.clone());
+        // The whole window is the video. Its top bar is drawn into the picture and shows while the mouse moves.
         div()
             .id("anime-watch")
             .size_full()
-            .flex()
-            .flex_col()
             .bg(rgb(0x000000))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)))
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
-            .children(bar)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                this.mouse(ev.position);
+                if this.bar_shown {
+                    this.last_move = Instant::now();
+                } else {
+                    this.show_bar();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.focus.focus(window, cx);
+                if this.on_back(ev.position) {
+                    this.leave(window, cx);
+                    return;
+                }
+                this.mouse(ev.position);
+                let _ = this.mpv.command(&["keydown", "MBTN_LEFT"]);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                this.mouse(ev.position);
+                let _ = this.mpv.command(&["keyup", "MBTN_LEFT"]);
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
+                let up = ev.delta.pixel_delta(px(1.)).y > px(0.);
+                let _ = this.mpv.command(&["keypress", if up { "WHEEL_UP" } else { "WHEEL_DOWN" }]);
+            }))
             // The video is drawn into a view over this area. The view passes the mouse through, so it arrives here.
             .child(
-                div()
-                    .flex_1()
-                    .size_full()
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.mouse(ev.position)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                        this.mouse(ev.position);
-                        let _ = this.mpv.command(&["keydown", "MBTN_LEFT"]);
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| {
-                        this.mouse(ev.position);
-                        let _ = this.mpv.command(&["keyup", "MBTN_LEFT"]);
-                    }))
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
-                        let up = ev.delta.pixel_delta(px(1.)).y > px(0.);
-                        let _ = this.mpv.command(&["keypress", if up { "WHEEL_UP" } else { "WHEEL_DOWN" }]);
-                    }))
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                                origin.set((x, y));
-                                if surface.set_bounds(x, y, f32::from(bounds.size.width), f32::from(bounds.size.height)) {
-                                    let _ = redraw.unbounded_send(Event::Redraw);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    ),
+                canvas(
+                    move |bounds, _, _| {
+                        let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                        origin.set((x, y));
+                        size.set((f32::from(bounds.size.width), f32::from(bounds.size.height)));
+                        if surface.set_bounds(x, y, f32::from(bounds.size.width), f32::from(bounds.size.height)) && !pending.swap(true, Ordering::AcqRel) {
+                            let _ = redraw.unbounded_send(Event::Redraw);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_text_cant_inject_ass_tags() {
+        let ass = bar_overlay("Show {\\an9} · Episode 1", 1280., 720.);
+        // Six bands, the Back button and the title, and the title's own braces and backslash are gone.
+        assert_eq!(ass.lines().count(), 8);
+        let title = ass.lines().last().unwrap().rsplit_once('}').unwrap().1;
+        assert_eq!(title, "Show  an9  · Episode 1");
     }
 }

@@ -341,6 +341,14 @@ impl Render {
         unsafe { (self.lib.render_render)(self.ctx, params.as_mut_ptr()) };
     }
 
+    /// Takes the latest frame without drawing it, for when nobody can see the window.
+    pub fn skip(&self) {
+        let mut yes: c_int = 1;
+        let mut params = [RenderParam { kind: 13, data: (&mut yes as *mut c_int).cast() }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
+        // SAFETY: the params outlive the call.
+        unsafe { (self.lib.render_render)(self.ctx, params.as_mut_ptr()) };
+    }
+
     pub fn swapped(&self) {
         // SAFETY: valid context.
         unsafe { (self.lib.render_report_swap)(self.ctx) }
