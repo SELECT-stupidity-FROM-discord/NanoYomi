@@ -350,9 +350,12 @@ impl Render {
     pub fn draw(&self, fbo: i32, w: i32, h: i32) {
         let mut target = OpenGlFbo { fbo, w, h, internal_format: 0 };
         let mut flip: c_int = 1;
+        // By default the call waits for the frame's moment, which would hold up the window's own thread.
+        let mut block: c_int = 0;
         let mut params = [
             RenderParam { kind: 3, data: (&mut target as *mut OpenGlFbo).cast() },
             RenderParam { kind: 4, data: (&mut flip as *mut c_int).cast() },
+            RenderParam { kind: 12, data: (&mut block as *mut c_int).cast() },
             RenderParam { kind: 0, data: std::ptr::null_mut() },
         ];
         // SAFETY: the params outlive the call.

@@ -378,7 +378,9 @@ impl Watch {
             menu: self.menu.clone(),
         };
         let layout = controls::layout(&state, w, h);
-        let _ = self.mpv.command(&["osd-overlay", "1", "ass-events", &layout.ass, &format!("{}", w as i32), &format!("{}", h as i32)]);
+        if let Err(e) = self.mpv.command(&["osd-overlay", "1", "ass-events", &layout.ass, &format!("{}", w as i32), &format!("{}", h as i32)]) {
+            eprintln!("player controls: {e}");
+        }
         self.hits = layout.hits;
         self.shown = (top, bottom);
         self.drawn = (w as i32, h as i32);
@@ -524,6 +526,9 @@ impl Watch {
     fn mouse_moved(&mut self, p: Point<Pixels>) {
         let (x, y) = self.rel(p);
         let (_, h) = self.size.get();
+        if std::env::var_os("NANO_DEBUG_PLAYER").is_some() {
+            eprintln!("player pointer: x={x:.0} y={y:.0} size={:?} top={} bottom={}", self.size.get(), y < controls::TOP_H, y > h - controls::BOTTOM_H);
+        }
         let (mx, my) = self.in_video(x, y);
         let _ = self.mpv.command(&["mouse", &mx, &my]);
         self.last_move = Instant::now();
