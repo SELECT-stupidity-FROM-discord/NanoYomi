@@ -22,6 +22,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const BAR_STAYS: Duration = Duration::from_millis(2500);
 /// The top bar's height, and how far in its text starts so it clears the window's own buttons.
 const BAR_H: f32 = 96.;
+/// How many strips make up the fade.
+const BANDS: i32 = 28;
 const BAR_X: f32 = 92.;
 /// The Back button's reach, in the same pixels.
 const BACK_W: f32 = 130.;
@@ -29,11 +31,10 @@ const BACK_W: f32 = 130.;
 /// ASS text for the top bar: a fading dark band, the Back button and the title. Sized in the player's own pixels.
 fn bar_overlay(title: &str, w: f32, h: f32) -> String {
     let mut out = String::new();
-    // Six bands, dark at the top to clear at the bottom, since ASS has no gradient.
-    let bands = 6;
-    for i in 0..bands {
-        let (y0, y1) = (BAR_H * i as f32 / bands as f32, BAR_H * (i + 1) as f32 / bands as f32);
-        let alpha = 0x40 + (0xFF - 0x40) * i / bands;
+    // Thin bands, dark at the top to clear at the bottom, since ASS has no gradient. Enough of them that no stripe shows.
+    for i in 0..BANDS {
+        let (y0, y1) = (BAR_H * i as f32 / BANDS as f32, BAR_H * (i + 1) as f32 / BANDS as f32);
+        let alpha = 0x4A + ((0xFF - 0x4A) as f32 * (i as f32 / BANDS as f32).powf(0.75)) as i32;
         out += &format!("{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H000000&\\1a&H{alpha:02X}&\\p1}}m 0 {y0} l {w} {y0} {w} {y1} 0 {y1}{{\\p0}}\n");
     }
     // Braces and backslashes would be read as ASS tags.
@@ -67,6 +68,8 @@ pub struct Watch {
     /// A frame was dropped because the window was hidden, so draw again when it's back.
     skipped: bool,
     bar_shown: bool,
+    /// The pointer is up in the bar's reach, where it stays until the pointer leaves.
+    hover_top: bool,
     bar_drawn: (i32, i32),
     last_move: Instant,
     source: String,
@@ -192,6 +195,7 @@ impl Watch {
                 pending,
                 skipped: false,
                 bar_shown: false,
+                hover_top: false,
                 bar_drawn: (0, 0),
                 last_move: Instant::now(),
                 source,
@@ -215,7 +219,6 @@ impl Watch {
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             Event::Redraw => self.draw(),
-            Event::FileLoaded => self.show_bar(),
             Event::Property { name, value } => match (name.as_str(), value) {
                 ("time-pos", Value::Double(t)) => {
                     self.position = t;
@@ -309,7 +312,7 @@ impl Watch {
                 let _ = self.redraw.unbounded_send(Event::Redraw);
             }
         }
-        if self.bar_shown && self.error.is_none() && self.last_move.elapsed() > BAR_STAYS {
+        if self.bar_shown && self.error.is_none() && !self.hover_top && self.last_move.elapsed() > BAR_STAYS {
             self.hide_bar();
         }
     }
@@ -423,10 +426,17 @@ impl gpui::Render for Watch {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                 this.mouse(ev.position);
-                if this.bar_shown {
-                    this.last_move = Instant::now();
-                } else {
-                    this.show_bar();
+                // The bar belongs to the top edge: it comes when the pointer reaches it and goes when the pointer leaves.
+                let y = f32::from(ev.position.y) - this.origin.get().1;
+                this.hover_top = y < BAR_H;
+                if this.hover_top {
+                    if this.bar_shown {
+                        this.last_move = Instant::now();
+                    } else {
+                        this.show_bar();
+                    }
+                } else if this.bar_shown && this.error.is_none() && y > BAR_H + 24. {
+                    this.hide_bar();
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -471,8 +481,8 @@ mod tests {
     #[test]
     fn the_bar_text_cant_inject_ass_tags() {
         let ass = bar_overlay("Show {\\an9} · Episode 1", 1280., 720.);
-        // Six bands, the Back button and the title, and the title's own braces and backslash are gone.
-        assert_eq!(ass.lines().count(), 8);
+        // The fade's bands, the Back button and the title, and the title's own braces and backslash are gone.
+        assert_eq!(ass.lines().count(), BANDS as usize + 2);
         let title = ass.lines().last().unwrap().rsplit_once('}').unwrap().1;
         assert_eq!(title, "Show   an9  · Episode 1");
     }
