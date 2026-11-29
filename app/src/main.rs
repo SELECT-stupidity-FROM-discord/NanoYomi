@@ -1,3 +1,4 @@
+mod anime;
 mod browse;
 mod catalog;
 mod challenge;
