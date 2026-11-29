@@ -6,7 +6,7 @@ use crate::store::now_ms;
 use gpui::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -163,11 +163,15 @@ pub struct Prefs {
     pub source_order: Vec<String>,
     /// The host's heap in MB, or None to size it from the machine's memory.
     pub host_heap_mb: Option<u32>,
+    /// The languages chosen for an extension, by package. One that isn't here shows English, else everything.
+    pub languages: BTreeMap<String, Vec<String>>,
+    /// Set once the default repo has been added, so removing it sticks.
+    pub seeded: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { player: String::new(), custom_player: String::new(), oldest_first: false, repos: vec![], source_order: vec![], host_heap_mb: None }
+        Prefs { player: String::new(), custom_player: String::new(), oldest_first: false, repos: vec![], source_order: vec![], host_heap_mb: None, languages: BTreeMap::new(), seeded: false }
     }
 }
 
@@ -208,7 +212,20 @@ impl AnimeStore {
     pub fn load(path: PathBuf) -> Self {
         let (conn, mut data) = db::open(&path);
         data.shows.retain(Show::kept);
-        AnimeStore { db: Arc::new(Mutex::new(conn)), data, dirty: Dirty::default(), saving: false }
+        let mut dirty = Dirty::default();
+        if !data.prefs.seeded {
+            data.prefs.seeded = true;
+            data.prefs.repos.push(super::registry::default_repo());
+            dirty.prefs = true;
+        }
+        AnimeStore { db: Arc::new(Mutex::new(conn)), data, dirty, saving: false }
+    }
+
+    /// Writes anything the first load changed, like seeding the default repo.
+    pub fn flush_first(&mut self, cx: &mut Context<Self>) {
+        if self.dirty.prefs {
+            self.changed(cx);
+        }
     }
 
     pub fn prefs(&self) -> &Prefs {

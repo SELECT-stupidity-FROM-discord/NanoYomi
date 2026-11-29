@@ -2,4 +2,5 @@
 //! Nothing here reads or writes manga data.
 
 mod db;
+pub mod registry;
 pub mod store;

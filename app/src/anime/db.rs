@@ -17,6 +17,7 @@ const VERSION: i64 = 1;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value);
 CREATE TABLE IF NOT EXISTS repos (pos INTEGER PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS languages (pkg TEXT NOT NULL, pos INTEGER NOT NULL, lang TEXT NOT NULL, PRIMARY KEY (pkg, pos)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS source_order (pos INTEGER PRIMARY KEY, id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS shows (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
@@ -78,6 +79,11 @@ fn load_prefs(conn: &Connection) -> Res<Prefs> {
         .query_map([], |r| Ok(Repo { url: r.get(0)?, name: r.get(1)?, key: r.get(2)? }))?
         .collect::<Result<Vec<_>, _>>()?;
     let source_order = conn.prepare("SELECT id FROM source_order ORDER BY pos")?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    let mut languages = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for row in conn.prepare("SELECT pkg, lang FROM languages ORDER BY pkg, pos")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (pkg, lang) = row?;
+        languages.entry(pkg).or_default().push(lang);
+    }
     Ok(Prefs {
         player: setting(conn, "player")?.unwrap_or(d.player),
         custom_player: setting(conn, "custom_player")?.unwrap_or(d.custom_player),
@@ -85,6 +91,8 @@ fn load_prefs(conn: &Connection) -> Res<Prefs> {
         repos,
         source_order,
         host_heap_mb: setting::<i64>(conn, "host_heap_mb")?.map(|m| m as u32),
+        languages,
+        seeded: setting::<bool>(conn, "seeded")?.unwrap_or(d.seeded),
     })
 }
 
@@ -166,6 +174,7 @@ fn write_prefs(tx: &Transaction, p: &Prefs) -> Res<()> {
     put("player", Sql::Text(p.player.clone()))?;
     put("custom_player", Sql::Text(p.custom_player.clone()))?;
     put("oldest_first", Sql::Integer(p.oldest_first as i64))?;
+    put("seeded", Sql::Integer(p.seeded as i64))?;
     match p.host_heap_mb {
         Some(m) => put("host_heap_mb", Sql::Integer(m as i64))?,
         None => tx.execute("DELETE FROM settings WHERE key = 'host_heap_mb'", [])?,
@@ -173,6 +182,12 @@ fn write_prefs(tx: &Transaction, p: &Prefs) -> Res<()> {
     tx.execute("DELETE FROM repos", [])?;
     for (i, r) in p.repos.iter().enumerate() {
         tx.execute("INSERT INTO repos(pos, url, name, key) VALUES(?1, ?2, ?3, ?4)", params![i as i64, r.url, r.name, r.key])?;
+    }
+    tx.execute("DELETE FROM languages", [])?;
+    for (pkg, langs) in &p.languages {
+        for (i, l) in langs.iter().enumerate() {
+            tx.execute("INSERT INTO languages(pkg, pos, lang) VALUES(?1, ?2, ?3)", params![pkg, i as i64, l])?;
+        }
     }
     tx.execute("DELETE FROM source_order", [])?;
     for (i, id) in p.source_order.iter().enumerate() {
@@ -246,6 +261,8 @@ mod tests {
             repos: vec![Repo { url: "https://r.example/index.json".into(), name: "R".into(), key: "ab".repeat(32) }],
             source_order: vec!["9".into(), "3".into()],
             host_heap_mb: Some(768),
+            languages: [("a.pkg".to_string(), vec!["en".to_string(), "es".to_string()])].into(),
+            seeded: true,
         }
     }
 
