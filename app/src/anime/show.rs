@@ -277,6 +277,12 @@ impl ShowView {
                     ),
             )
             .children(self.error.clone().map(|e| div().text_color(rgb(ACCENT_TEXT)).child(e)))
+            .children(self.error.is_some().then(|| self.source.clone().filter(|s| !s.base_url.is_empty())).flatten().map(|s| {
+                // Some sources need a sign-in or a check on their site first, and their cookies reach the host when the panel closes.
+                pill("anime-open-site", "Open the site to sign in", false).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::challenge::browse(cx, s.host.clone(), s.base_url.clone(), crate::challenge::browser_user_agent(String::new()));
+                }))
+            }))
             .when(!n.description.is_empty(), |d| d.child(div().text_size(u(14.)).line_height(relative(1.55)).text_color(rgb(BODY)).child(crate::rich::render_blocks(&crate::rich::parse(&n.description)))))
             .into_any_element()
     }

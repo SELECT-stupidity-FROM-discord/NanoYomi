@@ -383,7 +383,13 @@ impl Render for Browse {
                     .child(div().text_size(u(48.)).text_color(rgb(crate::MUTED)).child("( x_x )"))
                     .child(div().text_size(u(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(crate::TEXT)).child("The shelf won't open"))
                     .child(div().max_w(u(560.)).text_color(rgb(ACCENT_TEXT)).child(self.status.clone()))
-                    .child(div().pt(u(12.)).child(retry(cx)))
+                    .child(div().pt(u(12.)).flex().gap_2().child(retry(cx)).when(self.source.as_ref().is_some_and(|s| !s.base_url.is_empty()), |d| {
+                        d.child(segment("anime-open-site", "Open the site", false).border_1().border_color(rgb(crate::LINE)).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(s) = &this.source {
+                                crate::challenge::browse(cx, s.host.clone(), s.base_url.clone(), crate::challenge::browser_user_agent(String::new()));
+                            }
+                        })))
+                    }))
                     .into_any_element()
             } else if empty || self.source.is_none() {
                 let hint = if self.source.is_none() { "Install an extension in Extensions, then pick it here.".to_string() } else { format!("{title} has nothing here. Try another listing.") };
