@@ -56,10 +56,40 @@ pub(crate) async fn fetch(source: &Source, cx: &mut gpui::AsyncApp, show: &Show,
     }
     let known = serde_json::to_value(&show.episodes).unwrap_or(Value::Null);
     let reply = source.call(cx, "update", json!({ "manga": raw, "chapters": known, "needsDetails": details, "needsChapters": episodes })).await?;
-    let mut found: Vec<Episode> = serde_json::from_value(reply["chapters"].clone()).unwrap_or_default();
+    let mut found = parse_episodes(&reply["chapters"]);
     // Sources list the newest first.
     found.reverse();
     Ok((reply["manga"].clone(), found))
+}
+
+/// Episodes from the host. A field the source left null is left at its default, and an episode with no address is skipped.
+fn parse_episodes(list: &Value) -> Vec<Episode> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let mut e = e.as_object()?.clone();
+            e.retain(|_, v| !v.is_null());
+            serde_json::from_value::<Episode>(Value::Object(e)).ok().filter(|e| !e.url.is_empty())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_fields_dont_lose_the_list() {
+        let list = json!([
+            { "url": "/1", "name": null, "chapterNumber": 1.0, "dateUpload": 5, "fillermark": false, "memo": null },
+            { "url": null, "name": "no address" },
+            { "url": "/2", "name": "Two", "scanlator": "G" }
+        ]);
+        let got = parse_episodes(&list);
+        assert_eq!(got.iter().map(|e| e.url.as_str()).collect::<Vec<_>>(), ["/1", "/2"]);
+        assert_eq!((got[0].name.as_str(), got[0].date, got[1].scanlator.as_deref()), ("", 5, Some("G")));
+    }
 }
 
 /// How to fetch a show's cover: through its source while it's installed, else only from disk.
