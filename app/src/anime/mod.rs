@@ -5,6 +5,7 @@ mod browse;
 mod catalog;
 mod db;
 mod library;
+mod mpv;
 mod palette;
 pub mod player;
 pub mod proxy;

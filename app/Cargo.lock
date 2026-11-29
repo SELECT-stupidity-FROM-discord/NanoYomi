@@ -4747,6 +4747,8 @@ dependencies = [
  "gtk",
  "image",
  "jxl-oxide",
+ "libc",
+ "libloading",
  "librqbit",
  "librqbit-dualstack-sockets",
  "mimalloc",
