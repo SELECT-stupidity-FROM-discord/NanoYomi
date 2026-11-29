@@ -2,7 +2,7 @@
 //! This is only layout: the player's state goes in, and the overlay text and the clickable areas come out.
 //! Everything is in the video area's own pixels, the same ones the mouse is measured in.
 
-use crate::{ACCENT, ACCENT_TEXT, MUTED, SURFACE, TEXT};
+use crate::{ACCENT, ACCENT_TEXT, LINE, MUTED, SURFACE, TEXT};
 
 /// How far down the top bar reaches, and how far up the bottom controls do.
 pub const TOP_H: f32 = 96.;
@@ -133,6 +133,21 @@ impl Ass {
         self.poly(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], color, alpha);
     }
 
+    /// A rectangle with rounded corners, and optionally a thin outline.
+    fn rrect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: u32, alpha: u8, outline: Option<u32>) {
+        let r = r.min((x1 - x0) / 2.).min((y1 - y0) / 2.);
+        let k = r * (1. - 0.5523);
+        let path = format!(
+            "m {:.1} {:.1} l {:.1} {:.1} b {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} l {:.1} {:.1} b {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} l {:.1} {:.1} b {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} l {:.1} {:.1} b {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
+            x0 + r, y0, x1 - r, y0, x1 - k, y0, x1, y0 + k, x1, y0 + r,
+            x1, y1 - r, x1, y1 - k, x1 - k, y1, x1 - r, y1,
+            x0 + r, y1, x0 + k, y1, x0, y1 - k, x0, y1 - r,
+            x0, y0 + r, x0, y0 + k, x0 + k, y0, x0 + r, y0,
+        );
+        let border = outline.map_or("\\bord0".to_string(), |c| format!("\\bord1\\3c&H{}&\\3a&H50&", bgr(c)));
+        self.out += &format!("{{\\an7\\pos(0,0)\\shad0{border}\\1c&H{}&\\1a&H{alpha:02X}&\\p1}}{path}{{\\p0}}\n", bgr(color));
+    }
+
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
         let k = r * 0.5523;
         self.out += &format!(
@@ -193,7 +208,7 @@ pub fn layout(s: &State, w: f32, h: f32) -> Layout {
     hits.push((Rect { x0: sx0 - 8., y0: sy - 18., x1: sx1 + 8., y1: sy + 18. }, Action::SeekBar));
     if let (Some(f), true) = (s.hover, s.duration > 0.) {
         let x = (sx0 + (sx1 - sx0) * f).clamp(sx0 + 30., sx1 - 30.);
-        a.rect(x - 32., sy - 44., x + 32., sy - 18., SURFACE, 0x20);
+        a.rrect(x - 32., sy - 46., x + 32., sy - 18., 8., SURFACE, 0x20, None);
         a.text(x, sy - 31., 5, FONT - 3., TEXT, 0, &clock(s.duration * f as f64));
     }
 
@@ -266,15 +281,21 @@ pub fn layout(s: &State, w: f32, h: f32) -> Layout {
         let right = anchors.iter().find(|(k, _)| *k == menu.kind).map_or(w - PAD, |(_, x)| *x + 8.);
         let (title, row) = (match menu.kind { MenuKind::Subtitles => "SUBTITLES", MenuKind::Audio => "AUDIO", MenuKind::Speed => "SPEED", MenuKind::Quality => "QUALITY" }, 34.);
         let shown: Vec<&MenuItem> = menu.items.iter().take(10).collect();
-        let (mw, mh) = (250., 44. + row * shown.len() as f32 + 8.);
-        let (x1, y1) = (right.min(w - PAD / 2.), cy - 34.);
+        // Wide enough for the longest name, since sources name versions at length.
+        let widest = shown.iter().map(|i| text_w(&i.label, FONT - 3.)).fold(0., f32::max);
+        let (mw, mh) = ((widest + 84.).clamp(250., w - PAD * 2.), 44. + row * shown.len() as f32 + 8.);
+        // Above the seek bar, so the bar stays in view.
+        let (x1, y1) = (right.min(w - PAD / 2.), sy - 30.);
         let (x0, y0) = (x1 - mw, y1 - mh);
-        a.rect(x0, y0, x1, y1, SURFACE, 0x18);
+        a.rrect(x0, y0, x1, y1, 16., SURFACE, 0x10, Some(LINE));
         hits.push((Rect { x0, y0, x1, y1 }, Action::Nothing));
         a.text(x0 + 18., y0 + 22., 4, FONT - 8., MUTED, 0, title);
         for (i, item) in shown.iter().enumerate() {
             let ry = y0 + 44. + row * i as f32;
             let color = if item.selected { ACCENT_TEXT } else { TEXT };
+            if item.selected {
+                a.rrect(x0 + 8., ry + 2., x1 - 8., ry + row - 2., 9., ACCENT, 0xD0, None);
+            }
             a.text(x0 + 18., ry + row / 2., 4, FONT - 3., color, 0, &format!("{}{}", if item.selected { "\u{25CF}  " } else { "     " }, item.label));
             hits.push((Rect { x0, y0: ry, x1, y1: ry + row }, Action::Pick(menu.kind, item.value.clone())));
         }
