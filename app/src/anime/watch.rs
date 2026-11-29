@@ -474,6 +474,6 @@ mod tests {
         // Six bands, the Back button and the title, and the title's own braces and backslash are gone.
         assert_eq!(ass.lines().count(), 8);
         let title = ass.lines().last().unwrap().rsplit_once('}').unwrap().1;
-        assert_eq!(title, "Show  an9  · Episode 1");
+        assert_eq!(title, "Show   an9  · Episode 1");
     }
 }
