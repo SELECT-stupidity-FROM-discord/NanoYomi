@@ -275,7 +275,7 @@ impl AnimeApp {
         cx.notify();
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let result = match player::play(&source, &show, &episode, &store, cx).await {
+            let result = match player::play(&source, &show, &episode, &store, None, cx).await {
                 Ok(player::Played::Internal(playback)) => {
                     // The built-in player needs the window, which is only reachable from inside it.
                     let (this, store, show, episode) = (this.clone(), store.clone(), show.clone(), episode.clone());
@@ -313,6 +313,11 @@ impl AnimeApp {
             Ok(view) => {
                 let (source, show_url) = (show.source.clone(), show.url.clone());
                 let sub = cx.subscribe_in(&view, window, move |this, _, ev: &watch::WatchEvent, window, cx| {
+                    if let watch::WatchEvent::Quality(i) = ev {
+                        // The player stays up while the other version is found.
+                        this.switch_quality(&source, &show_url, *i, cx);
+                        return;
+                    }
                     this.watching = None;
                     this.focus.focus(window, cx);
                     if let watch::WatchEvent::Next(current) = ev {
@@ -326,6 +331,26 @@ impl AnimeApp {
             Err(e) => self.notice = Some(format!("The built-in player couldn't start: {e}").into()),
         }
         cx.notify();
+    }
+
+    /// Asks the source for the same episode again, and has the open player carry on with the version picked.
+    fn switch_quality(&mut self, source: &str, show_url: &str, pick: usize, cx: &mut Context<Self>) {
+        let Some(show) = self.store.read(cx).get(source, show_url).cloned() else { return };
+        let Some((view, _)) = &self.watching else { return };
+        let view = view.clone();
+        let current = view.read(cx).episode_url();
+        let Some(episode) = show.episodes.iter().find(|e| e.url == current).cloned() else { return };
+        let src = self.registry.read(cx).source_or_saved(&show.source, &show.source_name);
+        let store = self.store.clone();
+        cx.spawn(async move |_, cx| {
+            let result = player::play(&src, &show, &episode, &store, Some(pick), cx).await;
+            let _ = view.update(cx, |w, cx| match result {
+                Ok(player::Played::Internal(playback)) => w.switch(playback, cx),
+                Ok(player::Played::External) => w.fail("That version was handed to another player.".into(), cx),
+                Err(e) => w.fail(e, cx),
+            });
+        })
+        .detach();
     }
 
     /// Plays the episode after `current`, when the viewer asks for it.

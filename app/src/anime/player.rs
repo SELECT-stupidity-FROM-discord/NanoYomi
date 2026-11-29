@@ -35,6 +35,9 @@ pub struct Playback {
     pub url: String,
     /// libmpv options, from the source's subtitle and audio tracks and its own mpv arguments.
     pub options: Vec<(String, String)>,
+    /// The titles of the playable versions the source offered, like "1080p", and which one this is.
+    pub qualities: Vec<String>,
+    pub quality: usize,
 }
 
 pub enum Played {
@@ -49,21 +52,24 @@ pub fn internal_available() -> bool {
 }
 
 /// Resolves the episode's videos, notes that it was started, and starts a player.
-pub async fn play(source: &Source, show: &Show, episode: &Episode, store: &gpui::Entity<AnimeStore>, cx: &mut gpui::AsyncApp) -> Result<Played, String> {
+/// `pick` chooses one of the playable versions by its place in the list, and is for switching quality while watching.
+pub async fn play(source: &Source, show: &Show, episode: &Episode, store: &gpui::Entity<AnimeStore>, pick: Option<usize>, cx: &mut gpui::AsyncApp) -> Result<Played, String> {
     let videos = source.call(cx, "videos", json!({ "episode": episode })).await?;
     let list = videos.as_array().ok_or("the source replied with a broken video list")?;
     let is_playable = |v: &&Value| v["videoUrl"].as_str().is_some_and(|u| !u.is_empty() && u != "null");
-    let video = list
-        .iter()
-        .find(|v| v["preferred"].as_bool() == Some(true) && is_playable(v))
-        .or_else(|| list.iter().find(is_playable))
-        .ok_or("This episode has no playable video right now.")?;
+    let playable: Vec<&Value> = list.iter().filter(is_playable).collect();
+    let default = playable.iter().position(|v| v["preferred"].as_bool() == Some(true)).unwrap_or(0);
+    let quality = pick.filter(|&i| i < playable.len()).unwrap_or(default);
+    let video = *playable.get(quality).ok_or("This episode has no playable video right now.")?;
+    let qualities: Vec<String> = playable.iter().enumerate().map(|(i, v)| v["quality"].as_str().filter(|q| !q.is_empty()).map_or_else(|| format!("Version {}", i + 1), str::to_string)).collect();
     let url = video["videoUrl"].as_str().unwrap_or_default().to_string();
-    // Starting an episode counts as progress, so History picks it back up.
-    let (source_id, show_url) = (show.source.clone(), show.url.clone());
-    store.update(cx, |s, cx| s.started(&source_id, &show_url, episode, cx));
+    // Starting an episode counts as progress, so History picks it back up. Switching quality isn't a new start.
+    if pick.is_none() {
+        let (source_id, show_url) = (show.source.clone(), show.url.clone());
+        store.update(cx, |s, cx| s.started(&source_id, &show_url, episode, cx));
+    }
     let (player_pref, custom_player) = store.read_with(cx, |s, _| (s.prefs().player.clone(), s.prefs().custom_player.clone()));
-    launch(video, &url, source.host.clone(), &player_pref, &custom_player, cx).await
+    launch(video, &url, source.host.clone(), &player_pref, &custom_player, (qualities, quality), cx).await
 }
 
 async fn launch(
@@ -72,6 +78,7 @@ async fn launch(
     host: Arc<crate::host::Host>,
     player_pref: &str,
     custom_player: &str,
+    versions: (Vec<String>, usize),
     cx: &mut gpui::AsyncApp,
 ) -> Result<Played, String> {
     let mut user_agent = String::new();
@@ -168,7 +175,7 @@ async fn launch(
                 .filter_map(|t| t.strip_prefix("--"))
                 .map(|t| t.split_once('=').map_or_else(|| (t.to_string(), "yes".to_string()), |(k, v)| (k.to_string(), v.to_string())))
                 .collect();
-            return Ok(Played::Internal(Playback { url: playable, options }));
+            return Ok(Played::Internal(Playback { url: playable, options, qualities: versions.0, quality: versions.1 }));
         }
         eprintln!("built-in player unavailable, using an external one: {}", super::mpv::unavailable_reason().unwrap_or_else(|| "this system has no video view yet".into()));
     }

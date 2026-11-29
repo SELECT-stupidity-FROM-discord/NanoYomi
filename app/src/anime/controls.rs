@@ -19,6 +19,7 @@ pub enum MenuKind {
     Subtitles,
     Audio,
     Speed,
+    Quality,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -81,6 +82,8 @@ pub struct State {
     pub muted: bool,
     pub speed: f64,
     pub has_next: bool,
+    /// The source offered more than one version of the episode.
+    pub qualities: bool,
     /// Where along the seek bar the pointer is, while it's over it.
     pub hover: Option<f32>,
     pub dragging: bool,
@@ -245,7 +248,11 @@ pub fn layout(s: &State, w: f32, h: f32) -> Layout {
     rx -= 56.;
     let open = s.menu.as_ref().map(|m| m.kind);
     let mut anchors: Vec<(MenuKind, f32)> = vec![];
-    for (kind, label) in [(MenuKind::Speed, speed_label(s.speed)), (MenuKind::Audio, "Audio".to_string()), (MenuKind::Subtitles, "CC".to_string())] {
+    let mut buttons = vec![(MenuKind::Speed, speed_label(s.speed)), (MenuKind::Audio, "Audio".to_string()), (MenuKind::Subtitles, "CC".to_string())];
+    if s.qualities {
+        buttons.push((MenuKind::Quality, "Quality".to_string()));
+    }
+    for (kind, label) in buttons {
         let tw = text_w(&label, FONT - 2.) + 12.;
         let on = open == Some(kind);
         a.text(rx, cy, 6, FONT - 2., if on { ACCENT_TEXT } else { TEXT }, 0x10, &label);
@@ -257,7 +264,7 @@ pub fn layout(s: &State, w: f32, h: f32) -> Layout {
     // A menu opens above its button.
     if let Some(menu) = &s.menu {
         let right = anchors.iter().find(|(k, _)| *k == menu.kind).map_or(w - PAD, |(_, x)| *x + 8.);
-        let (title, row) = (match menu.kind { MenuKind::Subtitles => "SUBTITLES", MenuKind::Audio => "AUDIO", MenuKind::Speed => "SPEED" }, 34.);
+        let (title, row) = (match menu.kind { MenuKind::Subtitles => "SUBTITLES", MenuKind::Audio => "AUDIO", MenuKind::Speed => "SPEED", MenuKind::Quality => "QUALITY" }, 34.);
         let shown: Vec<&MenuItem> = menu.items.iter().take(10).collect();
         let (mw, mh) = (250., 44. + row * shown.len() as f32 + 8.);
         let (x1, y1) = (right.min(w - PAD / 2.), cy - 34.);
@@ -280,7 +287,7 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        State { title: "Show · Episode 1".into(), top: true, bottom: true, position: 61., duration: 1440., buffered: 300., paused: false, volume: 100., muted: false, speed: 1., has_next: true, hover: None, dragging: false, menu: None }
+        State { title: "Show · Episode 1".into(), top: true, bottom: true, position: 61., duration: 1440., buffered: 300., paused: false, volume: 100., muted: false, speed: 1., has_next: true, qualities: true, hover: None, dragging: false, menu: None }
     }
 
     fn hit(l: &Layout, x: f32, y: f32) -> Option<Action> {
@@ -302,6 +309,13 @@ mod tests {
         assert_eq!(hit(&l, PAD + 14. + 54., 720. - 52.), Some(Action::Next));
         assert_eq!(hit(&l, 1280. - PAD - 8., 720. - 52.), Some(Action::Fullscreen));
         assert_eq!(hit(&l, 640., 300.), None);
+    }
+
+    #[test]
+    fn the_quality_button_is_there_only_when_there_is_a_choice() {
+        let opens = |l: &Layout| l.hits.iter().any(|(_, a)| *a == Action::OpenMenu(MenuKind::Quality));
+        assert!(opens(&layout(&state(), 1280., 720.)));
+        assert!(!opens(&layout(&State { qualities: false, ..state() }, 1280., 720.)));
     }
 
     #[test]

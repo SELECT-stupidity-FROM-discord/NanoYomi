@@ -30,6 +30,8 @@ pub enum WatchEvent {
     Done,
     /// The viewer asked for the episode after this one, which is named by its address.
     Next(String),
+    /// The viewer picked another version of this episode, by its place in the list.
+    Quality(usize),
 }
 
 /// What a press on the seek bar or volume slider is dragging.
@@ -88,9 +90,16 @@ pub struct Watch {
     title: SharedString,
     episode: Episode,
     has_next: bool,
+    /// The versions of this episode the source offered, and which one is playing.
+    qualities: Vec<String>,
+    quality: usize,
+    /// Subtitle and audio files for a version just switched to, added once it has loaded. True is a subtitle.
+    pending_tracks: Vec<(bool, String)>,
     store: Entity<AnimeStore>,
     finished: bool,
     error: Option<SharedString>,
+    /// When a message that should fade was shown. Errors from a failed start stay.
+    error_at: Option<Instant>,
     fullscreen: bool,
     saved_at: Instant,
     focus: FocusHandle,
@@ -187,6 +196,7 @@ impl Watch {
             })
         };
         let (source, show_url, episode) = (show.source.clone(), show.url.clone(), episode.clone());
+        let (qualities, quality) = (playback.qualities.clone(), playback.quality);
         Ok(cx.new(|cx| {
             let task = cx.spawn_in(window, async move |this, cx| {
                 while let Some(ev) = rx.next().await {
@@ -241,9 +251,13 @@ impl Watch {
                 title: title.into(),
                 episode,
                 has_next,
+                qualities,
+                quality,
+                pending_tracks: vec![],
                 store,
                 finished: false,
                 error: None,
+                error_at: None,
                 fullscreen: false,
                 saved_at: Instant::now(),
                 focus,
@@ -302,6 +316,11 @@ impl Watch {
                 }
                 _ => {}
             },
+            Event::FileLoaded => {
+                for (is_sub, url) in std::mem::take(&mut self.pending_tracks) {
+                    let _ = self.mpv.command(&[if is_sub { "sub-add" } else { "audio-add" }, &url, "select"]);
+                }
+            }
             Event::EndFile { error: true, .. } => {
                 self.error = Some("The video wouldn't play. Try another episode or a different source.".into());
                 self.paint(true);
@@ -387,6 +406,7 @@ impl Watch {
             muted: self.muted,
             speed: self.speed,
             has_next: self.has_next,
+            qualities: self.qualities.len() > 1,
             hover: self.hover_seek,
             dragging: self.drag == Some(Drag::Seek),
             menu: self.menu.clone(),
@@ -415,6 +435,11 @@ impl Watch {
             self.hover_top = false;
             self.hover_bottom = false;
             self.hover_seek = None;
+        }
+        if self.error_at.is_some_and(|t| t.elapsed() > Duration::from_secs(6)) {
+            self.error = None;
+            self.error_at = None;
+            self.paint(true);
         }
         if self.paint_due || self.shown.1 || self.shown.0 {
             self.paint(false);
@@ -494,6 +519,7 @@ impl Watch {
             self.menu = None;
         } else {
             let items = match kind {
+                MenuKind::Quality => self.qualities.iter().enumerate().map(|(i, q)| MenuItem { label: q.clone(), value: i.to_string(), selected: i == self.quality }).collect(),
                 MenuKind::Speed => SPEEDS.iter().map(|&v| MenuItem { label: format!("{v}x"), value: format!("{v}"), selected: (self.speed - v).abs() < 0.01 }).collect(),
                 _ => self.tracks(kind),
             };
@@ -523,11 +549,20 @@ impl Watch {
                 self.set_volume(rect.along(x));
             }
             Action::OpenMenu(kind) => self.open_menu(kind),
+            Action::Pick(MenuKind::Quality, value) => {
+                if let Ok(i) = value.parse::<usize>() {
+                    if i != self.quality {
+                        self.quality = i;
+                        cx.emit(WatchEvent::Quality(i));
+                    }
+                }
+                self.menu = None;
+            }
             Action::Pick(kind, value) => {
                 let property = match kind {
                     MenuKind::Subtitles => "sid",
                     MenuKind::Audio => "aid",
-                    MenuKind::Speed => "speed",
+                    MenuKind::Speed | MenuKind::Quality => "speed",
                 };
                 let _ = self.mpv.set(property, &value);
                 self.menu = None;
@@ -605,6 +640,48 @@ impl Watch {
         }
         self.drag = None;
         self.paint(true);
+    }
+
+    /// The address of the episode being watched, so the app can ask for another version of it.
+    pub fn episode_url(&self) -> String {
+        self.episode.url.clone()
+    }
+
+    /// Plays another version of the same episode from where this one has got to.
+    pub fn switch(&mut self, playback: Playback, cx: &mut Context<Self>) {
+        self.error = None;
+        self.error_at = None;
+        self.finished = false;
+        self.qualities = playback.qualities;
+        self.quality = playback.quality;
+        self.pending_tracks.clear();
+        for (k, v) in playback.options {
+            match k.as_str() {
+                "sub-file" => self.pending_tracks.push((true, v)),
+                "audio-file" => self.pending_tracks.push((false, v)),
+                // Picked when the file has loaded, along with the tracks it was added for.
+                "sid" | "aid" => {}
+                _ => {
+                    let _ = self.mpv.set(&k, &v);
+                }
+            }
+        }
+        let start = format!("start={:.2}", self.position);
+        let args: Vec<&str> = if self.position > 5. { vec!["loadfile", &playback.url, "replace", "-1", &start] } else { vec!["loadfile", &playback.url, "replace"] };
+        if let Err(e) = self.mpv.command(&args) {
+            self.error = Some(format!("Couldn't switch version: {e}").into());
+            self.error_at = Some(Instant::now());
+        }
+        self.flash();
+        cx.notify();
+    }
+
+    /// Shows why a switch didn't happen, over the video that's still playing.
+    pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        self.error_at = Some(Instant::now());
+        self.paint(true);
+        cx.notify();
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
