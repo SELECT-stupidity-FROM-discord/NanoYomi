@@ -37,6 +37,30 @@ struct RawEndFile {
 
 type Handle = *mut c_void;
 
+#[repr(C)]
+struct RenderParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct OpenGlInit {
+    get_proc_address: ProcFn,
+    ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct OpenGlFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+/// Looks up an OpenGL function by name, for libmpv's renderer.
+pub type ProcFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+type UpdateFn = unsafe extern "C" fn(*mut c_void);
+
 struct Lib {
     _lib: Library,
     create: unsafe extern "C" fn() -> Handle,
@@ -49,6 +73,12 @@ struct Lib {
     wakeup: unsafe extern "C" fn(Handle),
     terminate_destroy: unsafe extern "C" fn(Handle),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    render_create: unsafe extern "C" fn(*mut Handle, Handle, *mut RenderParam) -> c_int,
+    render_set_update_callback: unsafe extern "C" fn(Handle, Option<UpdateFn>, *mut c_void),
+    render_update: unsafe extern "C" fn(Handle) -> u64,
+    render_render: unsafe extern "C" fn(Handle, *mut RenderParam) -> c_int,
+    render_report_swap: unsafe extern "C" fn(Handle),
+    render_free: unsafe extern "C" fn(Handle),
 }
 
 /// Where a libmpv might be: an override, next to the app, then the usual install places.
@@ -100,6 +130,12 @@ fn load() -> Result<Lib, String> {
             wakeup: sym!(b"mpv_wakeup\0"),
             terminate_destroy: sym!(b"mpv_terminate_destroy\0"),
             error_string: sym!(b"mpv_error_string\0"),
+            render_create: sym!(b"mpv_render_context_create\0"),
+            render_set_update_callback: sym!(b"mpv_render_context_set_update_callback\0"),
+            render_update: sym!(b"mpv_render_context_update\0"),
+            render_render: sym!(b"mpv_render_context_render\0"),
+            render_report_swap: sym!(b"mpv_render_context_report_swap\0"),
+            render_free: sym!(b"mpv_render_context_free\0"),
             _lib: lib,
         })
     }
@@ -136,6 +172,8 @@ pub enum Event {
     /// `error` is true when playback failed instead of ending.
     EndFile { error: bool, eof: bool },
     Property { name: String, value: Value },
+    /// The renderer has a new frame, or the view changed size.
+    Redraw,
     Other,
 }
 
@@ -251,6 +289,77 @@ impl Mpv {
         unsafe { (self.lib.wakeup)(self.ctx) }
     }
 }
+
+/// mpv drawing into an OpenGL context the app owns. Make that context current before every call here.
+pub struct Render {
+    lib: &'static Lib,
+    ctx: Handle,
+    callback: *mut Box<dyn Fn() + Send + Sync>,
+}
+
+unsafe extern "C" fn trampoline(data: *mut c_void) {
+    // SAFETY: `data` is the boxed closure `Render::new` handed over, alive until the context is freed.
+    let f = unsafe { &*(data as *const Box<dyn Fn() + Send + Sync>) };
+    f();
+}
+
+impl Render {
+    /// `mpv` has to be started with `vo=libmpv`. `on_update` runs on an mpv thread when a frame is ready.
+    pub fn new(mpv: &Mpv, get_proc: ProcFn, on_update: impl Fn() + Send + Sync + 'static) -> Result<Render, String> {
+        let lib = mpv.lib;
+        let mut init = OpenGlInit { get_proc_address: get_proc, ctx: std::ptr::null_mut() };
+        let mut params = [
+            RenderParam { kind: 1, data: c"opengl".as_ptr() as *mut c_void },
+            RenderParam { kind: 2, data: (&mut init as *mut OpenGlInit).cast() },
+            RenderParam { kind: 0, data: std::ptr::null_mut() },
+        ];
+        let mut ctx: Handle = std::ptr::null_mut();
+        // SAFETY: the params outlive the call, and the array ends with the invalid entry.
+        mpv.check(unsafe { (lib.render_create)(&mut ctx, mpv.ctx, params.as_mut_ptr()) })?;
+        let callback: *mut Box<dyn Fn() + Send + Sync> = Box::into_raw(Box::new(Box::new(on_update)));
+        // SAFETY: the closure is freed only after the callback is cleared in Drop.
+        unsafe { (lib.render_set_update_callback)(ctx, Some(trampoline), callback.cast()) };
+        Ok(Render { lib, ctx, callback })
+    }
+
+    /// Has to be called after every update callback, before drawing.
+    pub fn frame_ready(&self) -> bool {
+        // SAFETY: valid context.
+        unsafe { (self.lib.render_update)(self.ctx) & 1 != 0 }
+    }
+
+    /// Draws into framebuffer `fbo`, `w` by `h` pixels, upside down the way OpenGL wants it.
+    pub fn draw(&self, fbo: i32, w: i32, h: i32) {
+        let mut target = OpenGlFbo { fbo, w, h, internal_format: 0 };
+        let mut flip: c_int = 1;
+        let mut params = [
+            RenderParam { kind: 3, data: (&mut target as *mut OpenGlFbo).cast() },
+            RenderParam { kind: 4, data: (&mut flip as *mut c_int).cast() },
+            RenderParam { kind: 0, data: std::ptr::null_mut() },
+        ];
+        // SAFETY: the params outlive the call.
+        unsafe { (self.lib.render_render)(self.ctx, params.as_mut_ptr()) };
+    }
+
+    pub fn swapped(&self) {
+        // SAFETY: valid context.
+        unsafe { (self.lib.render_report_swap)(self.ctx) }
+    }
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        // SAFETY: the callback is cleared before the closure it points at goes away.
+        unsafe {
+            (self.lib.render_set_update_callback)(self.ctx, None, std::ptr::null_mut());
+            (self.lib.render_free)(self.ctx);
+            drop(Box::from_raw(self.callback));
+        }
+    }
+}
+
+// SAFETY: the context is only used on the thread that owns the GL context, and the callback is Send + Sync.
+unsafe impl Send for Render {}
 
 #[derive(Clone, Copy)]
 pub enum Kind {

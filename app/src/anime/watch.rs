@@ -1,18 +1,19 @@
-//! The built-in player: libmpv draws into a native view under this screen's video area, with mpv's own controls on top.
+//! The built-in player: libmpv draws into an OpenGL view over this screen's video area, with mpv's own controls drawn in the picture.
 //! Nano adds a bar above it, keeps the episode's progress, and marks it watched.
 
-use super::mpv::{Event, Kind, Mpv, Value};
+use super::mpv::{Event, Kind, Mpv, Render, Value};
 use super::player::Playback;
 use super::store::{AnimeStore, Episode, Show};
-use super::surface::Surface;
+use super::surface::{GET_PROC, Surface};
 use crate::catalog::small_button;
 use crate::{ACCENT_TEXT, LINE, MUTED, TEXT, u};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, canvas, div, rgb,
+    AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Task, Window, canvas, div, px, rgb,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,11 @@ pub struct Watch {
     stop: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
     surface: Rc<Surface>,
+    /// mpv's renderer, dropped while the GL context is current and before mpv itself.
+    render: Option<Render>,
+    redraw: mpsc::UnboundedSender<Event>,
+    /// Where the video area starts in the window, for turning a mouse position into one in the video.
+    origin: Rc<Cell<(f32, f32)>>,
     source: String,
     show_url: String,
     title: SharedString,
@@ -48,10 +54,10 @@ pub struct Watch {
 
 impl EventEmitter<WatchEvent> for Watch {}
 
-fn start(mpv: &Mpv, surface: &Surface, playback: &Playback, resume: f64, title: &str) -> Result<(), String> {
-    let wid = surface.wid().to_string();
+fn configure(mpv: &Mpv, playback: &Playback, resume: f64, title: &str) -> Result<(), String> {
     let base = [
-        ("wid", wid.as_str()),
+        // Nano owns the window and the GL context, and mpv only renders into them.
+        ("vo", "libmpv"),
         // mpv's own on-screen controls, so seeking, tracks and speed work without rebuilding them here.
         ("osc", "yes"),
         ("input-default-bindings", "yes"),
@@ -82,7 +88,7 @@ fn start(mpv: &Mpv, surface: &Surface, playback: &Playback, resume: f64, title: 
     for (id, name, kind) in [(1, "time-pos", Kind::Double), (2, "duration", Kind::Double), (3, "eof-reached", Kind::Flag), (4, "fullscreen", Kind::Flag)] {
         mpv.observe(id, name, kind)?;
     }
-    mpv.command(&["loadfile", &playback.url])
+    Ok(())
 }
 
 impl Watch {
@@ -92,12 +98,20 @@ impl Watch {
         let mpv = Arc::new(Mpv::new()?);
         let resume = show.progress.as_ref().filter(|p| p.episode == episode.url && p.position > 0.).map_or(0., |p| p.position);
         let title = format!("{} · {}", show.title, episode.name);
-        start(&mpv, &surface, &playback, resume, &title)?;
+        configure(&mpv, &playback, resume, &title)?;
 
         let (tx, mut rx) = mpsc::unbounded();
+        surface.make_current();
+        let render = Render::new(&mpv, GET_PROC, {
+            let tx = tx.clone();
+            move || {
+                let _ = tx.unbounded_send(Event::Redraw);
+            }
+        })?;
+        mpv.command(&["loadfile", &playback.url])?;
         let stop = Arc::new(AtomicBool::new(false));
         let reader = {
-            let (mpv, stop) = (mpv.clone(), stop.clone());
+            let (mpv, stop, tx) = (mpv.clone(), stop.clone(), tx.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     match mpv.wait(0.25) {
@@ -128,6 +142,9 @@ impl Watch {
                 stop,
                 reader: Some(reader),
                 surface,
+                render: Some(render),
+                redraw: tx,
+                origin: Rc::new(Cell::new((0., 0.))),
                 source,
                 show_url,
                 title: title.into(),
@@ -147,6 +164,7 @@ impl Watch {
 
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
+            Event::Redraw => self.draw(),
             Event::Property { name, value } => match (name.as_str(), value) {
                 ("time-pos", Value::Double(t)) => {
                     self.position = t;
@@ -172,6 +190,32 @@ impl Watch {
             }
             _ => {}
         }
+    }
+
+    /// Draws mpv's latest frame, and its controls, into the video view.
+    fn draw(&mut self) {
+        let Some(render) = &self.render else { return };
+        self.surface.make_current();
+        let (w, h) = self.surface.pixels();
+        if w > 0 && h > 0 {
+            render.frame_ready();
+            render.draw(0, w, h);
+            self.surface.flush();
+            render.swapped();
+        }
+    }
+
+    /// A position in the window as mpv wants it: real pixels from the video's top-left.
+    fn in_video(&self, p: Point<Pixels>) -> (String, String) {
+        let (ox, oy) = self.origin.get();
+        let s = self.surface.scale();
+        let at = |v: Pixels, o: f32| (((f32::from(v) - o) * s).max(0.) as i32).to_string();
+        (at(p.x, ox), at(p.y, oy))
+    }
+
+    fn mouse(&self, p: Point<Pixels>) {
+        let (x, y) = self.in_video(p);
+        let _ = self.mpv.command(&["mouse", &x, &y]);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -240,6 +284,9 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // The renderer goes first, with its GL context current, or mpv can't shut down.
+        self.surface.make_current();
+        self.render = None;
         let _ = self.mpv.command(&["quit"]);
         self.mpv.wake();
         if let Some(r) = self.reader.take() {
@@ -248,9 +295,9 @@ impl Drop for Watch {
     }
 }
 
-impl Render for Watch {
+impl gpui::Render for Watch {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let surface = self.surface.clone();
+        let (surface, origin, redraw) = (self.surface.clone(), self.origin.clone(), self.redraw.clone());
         let bar = (!self.fullscreen).then(|| {
             div()
                 .flex_none()
@@ -284,14 +331,37 @@ impl Render for Watch {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
             .children(bar)
-            // The video sits in the native view, which follows this empty area.
+            // The video is drawn into a view over this area. The view passes the mouse through, so it arrives here.
             .child(
-                canvas(
-                    move |bounds, _, _| surface.set_bounds(f32::from(bounds.origin.x), f32::from(bounds.origin.y), f32::from(bounds.size.width), f32::from(bounds.size.height)),
-                    |_, _, _, _| {},
-                )
-                .flex_1()
-                .size_full(),
+                div()
+                    .flex_1()
+                    .size_full()
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.mouse(ev.position)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                        this.mouse(ev.position);
+                        let _ = this.mpv.command(&["keydown", "MBTN_LEFT"]);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                        this.mouse(ev.position);
+                        let _ = this.mpv.command(&["keyup", "MBTN_LEFT"]);
+                    }))
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
+                        let up = ev.delta.pixel_delta(px(1.)).y > px(0.);
+                        let _ = this.mpv.command(&["keypress", if up { "WHEEL_UP" } else { "WHEEL_DOWN" }]);
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                                origin.set((x, y));
+                                if surface.set_bounds(x, y, f32::from(bounds.size.width), f32::from(bounds.size.height)) {
+                                    let _ = redraw.unbounded_send(Event::Redraw);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    ),
             )
     }
 }
