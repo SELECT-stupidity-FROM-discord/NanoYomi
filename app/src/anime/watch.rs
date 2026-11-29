@@ -686,6 +686,10 @@ impl Watch {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         self.saved_at = Instant::now();
+        // Leaving before playback started has nothing to report, and would wipe the progress that was there.
+        if self.duration <= 0. {
+            return;
+        }
         let (source, url, episode, position, duration, finished) = (self.source.clone(), self.show_url.clone(), self.episode.clone(), self.position, self.duration, self.finished);
         self.store.update(cx, |s, cx| s.played(&source, &url, &episode, position, duration, finished, cx));
     }

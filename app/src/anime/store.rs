@@ -305,8 +305,12 @@ impl AnimeStore {
     }
 
     /// Notes that an episode was started, so History and Continue watching find it again.
+    /// Starting the episode that's already in progress keeps how far it got.
     pub fn started(&mut self, source: &str, url: &str, episode: &Episode, cx: &mut Context<Self>) {
-        self.edit(source, url, cx, |s| s.progress = Some(Progress { episode: episode.url.clone(), name: episode.name.clone(), position: 0., duration: 0., at: now_ms() }));
+        self.edit(source, url, cx, |s| {
+            let (position, duration) = s.progress.as_ref().filter(|p| p.episode == episode.url).map_or((0., 0.), |p| (p.position, p.duration));
+            s.progress = Some(Progress { episode: episode.url.clone(), name: episode.name.clone(), position, duration, at: now_ms() });
+        });
     }
 
     /// Saves how far playback got. Finishing an episode, or most of it, marks it watched.
