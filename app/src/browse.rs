@@ -170,13 +170,6 @@ impl Browse {
         .detach();
     }
 
-    pub(crate) fn set_filter(&mut self, p: Path, value: usize, cx: &mut Context<Self>) {
-        if let Some(f) = filters::get_mut(&mut self.filters, p) {
-            f["state"] = filters::next_state(f, value);
-            cx.notify();
-        }
-    }
-
     fn sync_filter_texts(&mut self, cx: &mut Context<Self>) {
         for (p, input) in &self.filter_inputs {
             let text = input.read(cx).text.clone();
@@ -294,6 +287,15 @@ pub(crate) fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedStr
         .when(on, |d| d.bg(rgb(TEXT)).text_color(rgb(BG)).font_weight(FontWeight::SEMIBOLD))
         .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER))))
         .child(label.into())
+}
+
+impl filters::FilterOwner for Browse {
+    fn set_filter(&mut self, p: Path, value: usize, cx: &mut Context<Self>) {
+        if let Some(f) = filters::get_mut(&mut self.filters, p) {
+            f["state"] = filters::next_state(f, value);
+            cx.notify();
+        }
+    }
 }
 
 impl Render for Browse {

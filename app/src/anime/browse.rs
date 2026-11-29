@@ -4,14 +4,17 @@ use super::registry::Registry;
 use super::store::AnimeStore;
 use super::{GAP, OpenShow, PAD, card, cover_fetch, notice};
 use crate::browse::segment;
+use crate::catalog::small_button;
+use crate::filters::{self, FilterOwner, Path};
 use crate::covers::{CARD_W, Covers, grid};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
 use crate::segmented::Segmented;
-use crate::{ACCENT_TEXT, Source, heading, u};
+use crate::{ACCENT_TEXT, LINE, SURFACE, Source, heading, u};
+use std::collections::HashMap;
 use serde_json::{Value, json};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    AnyElement, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     div, prelude::FluentBuilder, rgb, uniform_list,
 };
 use std::ops::Range;
@@ -51,6 +54,11 @@ pub struct Browse {
     active: bool,
     /// Bumped on a source or listing change so late pages get dropped.
     generation: u64,
+    /// The source's filters, their starting values, and the text fields among them.
+    filters: Vec<Value>,
+    filter_defaults: Vec<Value>,
+    filter_inputs: HashMap<Path, Entity<TextInput>>,
+    filters_open: bool,
     status: SharedString,
     card_w: f32,
     _subs: Vec<Subscription>,
@@ -87,6 +95,10 @@ impl Browse {
             failed: false,
             active: false,
             generation: 0,
+            filters: vec![],
+            filter_defaults: vec![],
+            filter_inputs: HashMap::new(),
+            filters_open: false,
             status: "".into(),
             card_w: CARD_W,
             _subs: subs,
@@ -134,11 +146,63 @@ impl Browse {
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
         self.active = true;
         self.source = self.registry.read(cx).source(id);
+        self.load_filters(cx);
         let listing = if self.listing == Listing::Search && self.query.is_empty() { Listing::Popular } else { self.listing };
         self.show(listing, cx);
     }
 
+    /// Searches before the filters arrive just go out unfiltered.
+    fn load_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters.clear();
+        self.filter_defaults.clear();
+        self.filter_inputs.clear();
+        self.filters_open = false;
+        let Some(source) = self.source.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let result = source.call(cx, "filters", json!({})).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.source.as_ref().map(|s| &s.id) != Some(&source.id) {
+                    return; // switched source meanwhile
+                }
+                match result {
+                    Ok(Value::Array(list)) => {
+                        this.filter_inputs = filters::text_inputs(&list, cx);
+                        this.filter_defaults = list.clone();
+                        this.filters = list;
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("filters for {}: {e}", source.name),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_filter_texts(&mut self, cx: &mut Context<Self>) {
+        for (p, input) in &self.filter_inputs {
+            let text = input.read(cx).text.clone();
+            if let Some(f) = filters::get_mut(&mut self.filters, *p) {
+                f["state"] = json!(text);
+            }
+        }
+    }
+
+    fn apply_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters_open = false;
+        self.show(Listing::Search, cx);
+    }
+
+    fn reset_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters = self.filter_defaults.clone();
+        self.filter_inputs = filters::text_inputs(&self.filters, cx);
+        cx.notify();
+    }
+
     fn show(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        if listing == Listing::Search {
+            self.sync_filter_texts(cx);
+        }
         self.listing = listing;
         self.generation += 1;
         self.items.clear();
@@ -157,9 +221,9 @@ impl Browse {
         self.loading = true;
         self.status = "loading…".into();
         cx.notify();
-        let (page, generation, listing, query) = (self.page + 1, self.generation, self.listing, self.query.clone());
+        let (page, generation, listing, query, filters) = (self.page + 1, self.generation, self.listing, self.query.clone(), self.filters.clone());
         cx.spawn(async move |this, cx| {
-            let result = list(&source, cx, listing, page, &query).await;
+            let result = list(&source, cx, listing, page, &query, &filters).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -200,6 +264,15 @@ impl Browse {
     }
 }
 
+impl FilterOwner for Browse {
+    fn set_filter(&mut self, p: Path, value: usize, cx: &mut Context<Self>) {
+        if let Some(f) = filters::get_mut(&mut self.filters, p) {
+            f["state"] = filters::next_state(f, value);
+            cx.notify();
+        }
+    }
+}
+
 impl Render for Browse {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (cols, card_w) = grid(crate::content_width(window), PAD, GAP, CARD_W);
@@ -213,8 +286,16 @@ impl Render for Browse {
         } else {
             format!("{} shows", self.items.len()).into()
         };
-        let at = if self.listing == Listing::Latest { 1 } else { 0 };
-        self.switch.set(&["Popular", "Latest"], at);
+        // A search is a listing of its own, so the switch shows it while it's the one on screen.
+        let searching = self.listing == Listing::Search;
+        let at = match self.listing {
+            Listing::Popular => 0,
+            Listing::Latest => 1,
+            Listing::Search => 2,
+        };
+        self.switch.set(if searching { &["Popular", "Latest", "Search"] } else { &["Popular", "Latest"] }, at);
+        let filtered = !self.filters.is_empty();
+        let changed = filters::changed(&self.filters, &self.filter_defaults);
         let broken = self.failed && self.items.is_empty();
         let empty = self.source.is_some() && !self.loading && !self.failed && self.page > 0 && self.items.is_empty();
         let retry = |cx: &mut Context<Self>| {
@@ -223,8 +304,44 @@ impl Render for Browse {
                 this.load_next_page(cx);
             }))
         };
+        let drawer = self.filters_open.then(|| {
+            let body = filters::list(&self.filters, &self.filter_inputs, cx);
+            div()
+                .id("anime-filters-panel")
+                .occlude()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(u(400.))
+                .bg(rgb(SURFACE))
+                .border_l_1()
+                .border_color(rgb(LINE))
+                .flex()
+                .flex_col()
+                .child(div().px(u(24.)).pt(u(24.)).pb(u(12.)).flex().items_center().child(div().flex_1().text_size(u(17.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Filters")).child(
+                    small_button("anime-filters-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.filters_open = false;
+                        cx.notify();
+                    })),
+                ))
+                .child(div().id("anime-filters-scroll").flex_1().min_h_0().overflow_y_scroll().px(u(24.)).pb(u(24.)).child(body))
+                .child(
+                    div()
+                        .px(u(24.))
+                        .py(u(16.))
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .flex()
+                        .justify_end()
+                        .gap(u(10.))
+                        .child(small_button("anime-filters-reset", "Reset", false).on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))))
+                        .child(small_button("anime-filters-apply", "Apply", true).on_click(cx.listener(|this, _, _, cx| this.apply_filters(cx)))),
+                )
+        });
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .child(
@@ -238,9 +355,19 @@ impl Render for Browse {
                     .gap_4()
                     .child(div().flex_none().max_w_full().child(heading(&title, note)))
                     .child(div().ml_auto().flex().gap_2().child(self.switch.render("anime-listing", cx.listener(|this, i: &usize, _, cx| {
+                        if *i > 1 {
+                            return;
+                        }
                         this.switch.pick(*i);
                         this.show(if *i == 1 { Listing::Latest } else { Listing::Popular }, cx);
-                    }))))
+                    }))).when(filtered, |d| {
+                        let label = if changed > 0 { format!("Filters · {changed}") } else { "Filters".into() };
+                        let open = self.filters_open;
+                        d.child(div().p_1().rounded(u(20.)).border_1().border_color(rgb(LINE)).child(segment("anime-filters", label, open).on_click(cx.listener(|this, _, _, cx| {
+                            this.filters_open = !this.filters_open;
+                            cx.notify();
+                        }))))
+                    }))
                     .child(div().w(u(300.)).max_w_full().child(self.search.clone())),
             )
             .when(self.failed && !broken, |d| d.child(div().px(u(PAD)).pt(u(16.)).flex().items_center().gap_3().child(div().min_w_0().text_size(u(14.)).text_color(rgb(ACCENT_TEXT)).child(self.status.clone())).child(retry(cx))))
@@ -280,15 +407,17 @@ impl Render for Browse {
                 .flex_1()
                 .into_any_element()
             })
+            .children(drawer)
     }
 }
 
 /// One page of a source's popular, latest or search results.
-async fn list(source: &Source, cx: &mut gpui::AsyncApp, listing: Listing, page: u32, query: &str) -> Result<(Vec<Item>, bool), String> {
+async fn list(source: &Source, cx: &mut gpui::AsyncApp, listing: Listing, page: u32, query: &str, filters: &[Value]) -> Result<(Vec<Item>, bool), String> {
     let reply = match listing {
         Listing::Popular => source.call(cx, "popular", json!({ "page": page })).await?,
         Listing::Latest => source.call(cx, "latest", json!({ "page": page })).await?,
-        Listing::Search => source.call(cx, "search", json!({ "page": page, "query": query })).await?,
+        Listing::Search if filters.is_empty() => source.call(cx, "search", json!({ "page": page, "query": query })).await?,
+        Listing::Search => source.call(cx, "search", json!({ "page": page, "query": query, "filters": filters })).await?,
     };
     let found = reply["mangas"]
         .as_array()

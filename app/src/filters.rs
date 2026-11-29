@@ -1,7 +1,6 @@
 //! A source's search filters, drawn as a side panel in Browse.
 //! The host sends them as JSON and the same JSON goes back with each search.
 
-use crate::browse::Browse;
 use crate::input::TextInput;
 use crate::{ACCENT_TEXT, BG, FAINT, HOVER, LINE, MUTED, TEXT, u};
 use gpui::{
@@ -13,6 +12,11 @@ use std::collections::HashMap;
 
 /// A top-level index, and an index inside its group.
 pub type Path = (usize, Option<usize>);
+
+/// A Browse screen whose filter chips are clicked, so manga and anime can both draw them.
+pub trait FilterOwner: Sized + 'static {
+    fn set_filter(&mut self, p: Path, value: usize, cx: &mut Context<Self>);
+}
 
 pub fn get_mut(filters: &mut [Value], (i, j): Path) -> Option<&mut Value> {
     let f = filters.get_mut(i)?;
@@ -33,7 +37,7 @@ pub fn paths(filters: &[Value]) -> Vec<(Path, &Value)> {
         .collect()
 }
 
-pub fn text_inputs(filters: &[Value], cx: &mut Context<Browse>) -> HashMap<Path, Entity<TextInput>> {
+pub fn text_inputs<V: FilterOwner>(filters: &[Value], cx: &mut Context<V>) -> HashMap<Path, Entity<TextInput>> {
     paths(filters)
         .into_iter()
         .filter(|(_, f)| f["type"] == "text")
@@ -97,10 +101,10 @@ fn id(p: Path, k: usize) -> SharedString {
     format!("f{}-{}-{k}", p.0, p.1.map_or(-1, |j| j as i64)).into()
 }
 
-fn control(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<Browse>) -> AnyElement {
+fn control<V: FilterOwner>(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<V>) -> AnyElement {
     let name = f["name"].as_str().unwrap_or("");
     let e = cx.entity().downgrade();
-    let set = |k: usize, _: &mut Context<Browse>| {
+    let set = |k: usize, _: &mut Context<V>| {
         let e = e.clone();
         move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
             let _ = e.update(cx, |this, cx| this.set_filter(p, k, cx));
@@ -162,7 +166,7 @@ fn control(p: Path, f: &Value, inputs: &HashMap<Path, Entity<TextInput>>, cx: &m
     }
 }
 
-pub fn list(filters: &[Value], inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<Browse>) -> AnyElement {
+pub fn list<V: FilterOwner>(filters: &[Value], inputs: &HashMap<Path, Entity<TextInput>>, cx: &mut Context<V>) -> AnyElement {
     div().flex().flex_col().gap(u(16.)).children(filters.iter().enumerate().map(|(i, f)| control((i, None), f, inputs, cx))).into_any_element()
 }
 
