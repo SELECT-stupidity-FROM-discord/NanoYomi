@@ -43,8 +43,6 @@ struct Lib {
     initialize: unsafe extern "C" fn(Handle) -> c_int,
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
-    get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
-    free: unsafe extern "C" fn(*mut c_void),
     command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
     observe_property: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut RawEvent,
@@ -96,8 +94,6 @@ fn load() -> Result<Lib, String> {
             initialize: sym!(b"mpv_initialize\0"),
             set_option_string: sym!(b"mpv_set_option_string\0"),
             set_property_string: sym!(b"mpv_set_property_string\0"),
-            get_property_string: sym!(b"mpv_get_property_string\0"),
-            free: sym!(b"mpv_free\0"),
             command: sym!(b"mpv_command\0"),
             observe_property: sym!(b"mpv_observe_property\0"),
             wait_event: sym!(b"mpv_wait_event\0"),
@@ -197,20 +193,6 @@ impl Mpv {
         self.check(unsafe { (self.lib.set_property_string)(self.ctx, n.as_ptr(), v.as_ptr()) }).map_err(|e| format!("{name}: {e}"))
     }
 
-    pub fn get(&self, name: &str) -> Option<String> {
-        let n = cstr(name).ok()?;
-        // SAFETY: the returned string is copied and then freed with mpv_free.
-        unsafe {
-            let p = (self.lib.get_property_string)(self.ctx, n.as_ptr());
-            if p.is_null() {
-                return None;
-            }
-            let text = CStr::from_ptr(p).to_string_lossy().into_owned();
-            (self.lib.free)(p.cast());
-            Some(text)
-        }
-    }
-
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
         let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
@@ -224,7 +206,6 @@ impl Mpv {
         let format = match kind {
             Kind::Double => FORMAT_DOUBLE,
             Kind::Flag => FORMAT_FLAG,
-            Kind::Text => FORMAT_STRING,
         };
         // SAFETY: the name is copied by libmpv.
         self.check(unsafe { (self.lib.observe_property)(self.ctx, id, n.as_ptr(), format) })
@@ -275,7 +256,6 @@ impl Mpv {
 pub enum Kind {
     Double,
     Flag,
-    Text,
 }
 
 impl Drop for Mpv {
@@ -300,7 +280,6 @@ mod tests {
             m.option(k, v).unwrap();
         }
         m.start().unwrap();
-        assert!(m.get("mpv-version").unwrap().starts_with("mpv"));
         assert!(m.option("no-such-option", "1").is_err());
         m.observe(1, "pause", Kind::Flag).unwrap();
         m.set("pause", "yes").unwrap();

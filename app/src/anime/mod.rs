@@ -13,7 +13,9 @@ pub mod registry;
 mod settings;
 mod show;
 pub mod store;
+mod surface;
 mod torrent;
+mod watch;
 
 use crate::covers::{CARD_H, CARD_W, Fetch, cover};
 use crate::host::Host;
@@ -156,6 +158,8 @@ pub struct AnimeApp {
     palette: Option<palette::AnimePalette>,
     /// The line shown over the screen when an episode couldn't be played.
     notice: Option<SharedString>,
+    /// The built-in player, which takes over the whole window while an episode plays.
+    watching: Option<(Entity<watch::Watch>, Subscription)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -190,14 +194,14 @@ impl AnimeApp {
         focus.focus(window, cx);
         let subs = vec![
             cx.subscribe_in(&library, window, |this, _, ev: &OpenShow, window, cx| this.open_show(&ev.source, &ev.url, ev.raw.clone(), window, cx)),
-            cx.subscribe_in(&library, window, |this, _, ev: &WatchEpisode, _, cx| this.watch_stored(ev, cx)),
+            cx.subscribe_in(&library, window, |this, _, ev: &WatchEpisode, window, cx| this.watch_stored(ev, window, cx)),
             cx.subscribe_in(&library, window, |this, _, _: &library::GoBrowse, _, cx| this.go(Screen::Browse, cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenShow, window, cx| this.open_show(&ev.source, &ev.url, ev.raw.clone(), window, cx)),
             cx.observe(&registry, |_, _, cx| cx.notify()),
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&main, |_, _, cx| cx.notify()),
         ];
-        AnimeApp { store, registry, main, cache, screen: Screen::Library, library, browse, catalog: None, settings: None, show: None, closing: None, panel_moves: 0, sidebar_moves: 0, was_narrow: None, palette: None, notice: None, focus, _subs: subs }
+        AnimeApp { store, registry, main, cache, screen: Screen::Library, library, browse, catalog: None, settings: None, show: None, closing: None, panel_moves: 0, sidebar_moves: 0, was_narrow: None, palette: None, notice: None, watching: None, focus, _subs: subs }
     }
 
     fn close_show(&mut self, cx: &mut Context<Self>) {
@@ -240,11 +244,11 @@ impl AnimeApp {
     fn open_show(&mut self, source: &str, url: &str, raw: Option<Value>, window: &mut Window, cx: &mut Context<Self>) {
         let (store, registry, cache) = (self.store.clone(), self.registry.clone(), self.cache.clone());
         let view = cx.new(|cx| show::ShowView::new(source, url, raw, store, registry, cache, cx));
-        let sub = cx.subscribe_in(&view, window, |this, view, ev: &show::ShowEvent, _, cx| match ev {
+        let sub = cx.subscribe_in(&view, window, |this, view, ev: &show::ShowEvent, window, cx| match ev {
             show::ShowEvent::Back => this.close_show(cx),
             show::ShowEvent::Watch(index) => {
                 let s = view.read(cx).show().clone();
-                this.watch(s, *index, cx);
+                this.watch(s, *index, window, cx);
             }
         });
         if self.show.is_none() {
@@ -255,23 +259,36 @@ impl AnimeApp {
         cx.notify();
     }
 
-    fn watch_stored(&mut self, ev: &WatchEpisode, cx: &mut Context<Self>) {
+    fn watch_stored(&mut self, ev: &WatchEpisode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.store.read(cx).get(&ev.source, &ev.url).cloned() else { return };
         let index = s.episodes.iter().position(|e| e.url == ev.episode).unwrap_or_else(|| s.resume_index());
-        self.watch(s, index, cx);
+        self.watch(s, index, window, cx);
     }
 
     /// Resolves the episode's links through its source and hands the best one to the player.
-    fn watch(&mut self, show: Show, index: usize, cx: &mut Context<Self>) {
+    fn watch(&mut self, show: Show, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(episode) = show.episodes.get(index).cloned() else { return };
         let source = self.registry.read(cx).source_or_saved(&show.source, &show.source_name);
         let store = self.store.clone();
         self.notice = Some(format!("Opening {}…", episode.name).into());
         cx.notify();
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let result = player::play(&source, &show, &episode, &store, cx).await;
+            let result = match player::play(&source, &show, &episode, &store, cx).await {
+                Ok(player::Played::Internal(playback)) => {
+                    // The built-in player needs the window, which is only reachable from inside it.
+                    let (this, store, show, episode) = (this.clone(), store.clone(), show.clone(), episode.clone());
+                    cx.update_window(handle, move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.open_player(playback, &show, &episode, store, window, cx));
+                    })
+                    .map_err(|e| e.to_string())
+                }
+                Ok(player::Played::External) => Ok(()),
+                Err(e) => Err(e),
+            };
             let failed = result.is_err();
             let _ = this.update(cx, |this, cx| {
+                // The player opens over the notice, so it only matters if something went wrong.
                 this.notice = result.err().map(SharedString::from);
                 cx.notify();
             });
@@ -286,6 +303,23 @@ impl AnimeApp {
             });
         })
         .detach();
+    }
+
+    /// Puts the built-in player over the window, or shows why it couldn't start.
+    fn open_player(&mut self, playback: player::Playback, show: &Show, episode: &store::Episode, store: Entity<AnimeStore>, window: &mut Window, cx: &mut Context<Self>) {
+        match watch::Watch::open(playback, show, episode, store, window, cx) {
+            Ok(view) => {
+                let sub = cx.subscribe_in(&view, window, |this, _, _: &watch::WatchEvent, window, cx| {
+                    this.watching = None;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                });
+                self.notice = None;
+                self.watching = Some((view, sub));
+            }
+            Err(e) => self.notice = Some(format!("The built-in player couldn't start: {e}").into()),
+        }
+        cx.notify();
     }
 
     fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -472,6 +506,10 @@ impl AnimeApp {
 
 impl Render for AnimeApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // While an episode plays, the player is the whole window.
+        if let Some((view, _)) = &self.watching {
+            return div().size_full().child(view.clone()).into_any_element();
+        }
         let screen: AnyElement = match self.screen {
             Screen::Library | Screen::Updates | Screen::History => self.library.clone().into_any_element(),
             Screen::Browse => self.browse.clone().into_any_element(),

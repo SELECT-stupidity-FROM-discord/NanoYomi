@@ -73,7 +73,11 @@ impl Render for Settings {
                 .child(*name)
                 .on_click(move |_, _, cx| store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.player = id.clone())))
         });
-        let player = row("Video player", "Episodes open in this player. Auto tries mpv first, then the others it finds.", div().children(players));
+        let player = row("Video player", "Built-in plays inside Nano. The others open an app outside it, and Auto tries mpv first, then the others it finds.", div().children(players));
+        let note = (prefs.player == "internal" && !super::player::internal_available()).then(|| {
+            let why = super::mpv::unavailable_reason().unwrap_or_else(|| "This system doesn't have a built-in video view yet.".into());
+            div().w_full().py(u(10.)).text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child(format!("The built-in player isn't available, so an external one is used instead. {why}"))
+        });
         let custom = (prefs.player == "custom").then(|| {
             div().w_full().py(u(12.)).border_b_1().border_color(rgb(RULE)).child(div().pb(u(6.)).text_size(u(13.)).text_color(rgb(MUTED)).child("Use {url} where the video address goes. Without it the address is added at the end.")).child(self.custom.clone())
         });
@@ -113,6 +117,7 @@ impl Render for Settings {
             .child(label("PLAYBACK"))
             .child(player)
             .children(custom)
+            .children(note)
             .child(label("LIBRARY"))
             .child(episodes)
             .child(label("EXTENSIONS"))

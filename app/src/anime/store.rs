@@ -309,6 +309,18 @@ impl AnimeStore {
         self.edit(source, url, cx, |s| s.progress = Some(Progress { episode: episode.url.clone(), name: episode.name.clone(), position: 0., duration: 0., at: now_ms() }));
     }
 
+    /// Saves how far playback got. Finishing an episode, or most of it, marks it watched.
+    pub fn played(&mut self, source: &str, url: &str, episode: &Episode, position: f64, duration: f64, finished: bool, cx: &mut Context<Self>) {
+        let done = finished || (duration > 0. && position / duration >= 0.9);
+        self.edit(source, url, cx, |s| {
+            // A finished episode starts over next time, not at its last second.
+            s.progress = Some(Progress { episode: episode.url.clone(), name: episode.name.clone(), position: if done { 0. } else { position }, duration, at: now_ms() });
+            if done {
+                s.watched.insert(episode.url.clone());
+            }
+        });
+    }
+
     /// Notes episodes the library hasn't seen. Returns how many were new.
     pub fn found_episodes(&mut self, source: &str, url: &str, episodes: Vec<Episode>, cx: &mut Context<Self>) -> usize {
         let Some(s) = self.data.shows.iter_mut().find(|s| s.source == source && s.url == url) else { return 0 };

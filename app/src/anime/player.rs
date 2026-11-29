@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 pub const PLAYERS: &[(&str, &str)] = &[
+    ("internal", "Built-in"),
     ("", "Auto"),
     ("mpv", "mpv"),
     ("iina", "IINA"),
@@ -21,6 +22,7 @@ pub const PLAYERS: &[(&str, &str)] = &[
 
 #[cfg(not(target_os = "macos"))]
 pub const PLAYERS: &[(&str, &str)] = &[
+    ("internal", "Built-in"),
     ("", "Auto"),
     ("mpv", "mpv"),
     ("vlc", "VLC"),
@@ -28,8 +30,26 @@ pub const PLAYERS: &[(&str, &str)] = &[
     ("custom", "Custom"),
 ];
 
+/// What the built-in player needs to start an episode.
+pub struct Playback {
+    pub url: String,
+    /// libmpv options, from the source's subtitle and audio tracks and its own mpv arguments.
+    pub options: Vec<(String, String)>,
+}
+
+pub enum Played {
+    /// A player outside Nano has it.
+    External,
+    Internal(Playback),
+}
+
+/// The built-in player needs libmpv, and a video view this system can make.
+pub fn internal_available() -> bool {
+    cfg!(target_os = "macos") && super::mpv::available()
+}
+
 /// Resolves the episode's videos, notes that it was started, and starts a player.
-pub async fn play(source: &Source, show: &Show, episode: &Episode, store: &gpui::Entity<AnimeStore>, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+pub async fn play(source: &Source, show: &Show, episode: &Episode, store: &gpui::Entity<AnimeStore>, cx: &mut gpui::AsyncApp) -> Result<Played, String> {
     let videos = source.call(cx, "videos", json!({ "episode": episode })).await?;
     let list = videos.as_array().ok_or("the source replied with a broken video list")?;
     let is_playable = |v: &&Value| v["videoUrl"].as_str().is_some_and(|u| !u.is_empty() && u != "null");
@@ -53,7 +73,7 @@ async fn launch(
     player_pref: &str,
     custom_player: &str,
     cx: &mut gpui::AsyncApp,
-) -> Result<(), String> {
+) -> Result<Played, String> {
     let mut user_agent = String::new();
     let mut referer = String::new();
     let mut header_cookie = String::new();
@@ -141,10 +161,22 @@ async fn launch(
         }
     }
 
+    if player_pref == "internal" {
+        if internal_available() {
+            let options = tracks
+                .iter()
+                .filter_map(|t| t.strip_prefix("--"))
+                .map(|t| t.split_once('=').map_or_else(|| (t.to_string(), "yes".to_string()), |(k, v)| (k.to_string(), v.to_string())))
+                .collect();
+            return Ok(Played::Internal(Playback { url: playable, options }));
+        }
+        eprintln!("built-in player unavailable, using an external one: {}", super::mpv::unavailable_reason().unwrap_or_else(|| "this system has no video view yet".into()));
+    }
+    let player_pref = if player_pref == "internal" { "" } else { player_pref };
     let players = player_candidates(player_pref, custom_player, &playable, &tracks);
     for (bin, args) in &players {
         if spawn(bin, args.iter().map(|s| s.as_str()).collect()) {
-            return Ok(());
+            return Ok(Played::External);
         }
     }
     Err(missing_player_error(player_pref))

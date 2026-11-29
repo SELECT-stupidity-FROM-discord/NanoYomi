@@ -73,12 +73,16 @@ pub fn solve(cx: &mut App, host: Arc<Host>, url: String, user_agent: String) -> 
 
 /// Opens the site to sign in. Its cookies go to the host when the panel closes.
 pub fn browse(cx: &mut App, host: Arc<Host>, url: String, user_agent: String) {
-    open(cx, host, url, user_agent, "Sign in, then close this", Mode::SignIn);
+    // This runs from a click, while the window is mid-update, and a nested update of it is refused.
+    cx.defer(move |cx| open(cx, host, url, user_agent, "Sign in, then close this", Mode::SignIn));
 }
 
 fn open(cx: &mut App, host: Arc<Host>, url: String, user_agent: String, title: &'static str, mode: Mode) {
-    let Some(main) = main_window(cx) else { return };
-    let _ = main.update(cx, |root, window, cx| {
+    let Some(main) = main_window(cx) else {
+        eprintln!("sign-in panel: no main window");
+        return;
+    };
+    let opened = main.update(cx, |root, window, cx| {
         let mut builder = crate::webviews::builder().with_url(&url).with_bounds(rect(crate::titlebar::viewport(window)));
         if !user_agent.is_empty() {
             builder = builder.with_user_agent(&user_agent);
@@ -102,6 +106,9 @@ fn open(cx: &mut App, host: Arc<Host>, url: String, user_agent: String, title: &
         root.check = Some(check);
         cx.notify();
     });
+    if let Err(e) = opened {
+        eprintln!("sign-in panel: {e}");
+    }
 }
 
 impl Check {
