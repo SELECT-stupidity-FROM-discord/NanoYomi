@@ -228,6 +228,10 @@ impl AnimeStore {
         }
     }
 
+    pub fn peek_heap(path: &std::path::Path) -> Option<u32> {
+        db::peek_heap(path)
+    }
+
     pub fn prefs(&self) -> &Prefs {
         &self.data.prefs
     }
@@ -297,16 +301,6 @@ impl AnimeStore {
         self.edit(source, url, cx, |s| {
             s.in_library = on;
             s.added_at = if on { now_ms() } else { 0 };
-        });
-    }
-
-    pub fn mark_watched(&mut self, source: &str, url: &str, episode: &str, on: bool, cx: &mut Context<Self>) {
-        self.edit(source, url, cx, |s| {
-            if on {
-                s.watched.insert(episode.to_string());
-            } else {
-                s.watched.remove(episode);
-            }
         });
     }
 

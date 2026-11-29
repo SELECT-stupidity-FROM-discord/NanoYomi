@@ -342,6 +342,9 @@ pub struct Prefs {
     pub right_to_left: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Anime mode is open, which has its own library and settings in the `anime` folder.
+    #[serde(default)]
+    pub anime: bool,
     #[serde(default)]
     pub auto_download: bool,
     #[serde(default)]

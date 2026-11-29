@@ -68,6 +68,12 @@ pub fn open(path: &Path) -> (Option<Connection>, Data) {
     }
 }
 
+/// The host's heap size, read before the library is loaded, since the host starts first.
+pub fn peek_heap(path: &Path) -> Option<u32> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    setting::<i64>(&conn, "host_heap_mb").ok()?.map(|m| m as u32)
+}
+
 fn setting<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Res<Option<T>> {
     Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
@@ -169,7 +175,7 @@ fn write_show(tx: &Transaction, pos: usize, s: &Show) -> Res<()> {
 }
 
 fn write_prefs(tx: &Transaction, p: &Prefs) -> Res<()> {
-    let mut put = |k: &str, v: rusqlite::types::Value| tx.execute("INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![k, v]);
+    let put = |k: &str, v: rusqlite::types::Value| tx.execute("INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![k, v]);
     use rusqlite::types::Value as Sql;
     put("player", Sql::Text(p.player.clone()))?;
     put("custom_player", Sql::Text(p.custom_player.clone()))?;

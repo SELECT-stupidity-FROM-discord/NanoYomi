@@ -93,10 +93,6 @@ impl Registry {
         this
     }
 
-    pub fn host(&self) -> &Arc<Host> {
-        &self.host
-    }
-
     pub fn source(&self, id: &str) -> Option<Source> {
         self.sources.iter().find(|s| s.id == id).map(|s| Source { host: self.host.clone(), id: s.id.clone(), name: s.name.clone(), lang: s.lang.clone(), base_url: s.base_url.clone(), installed: true })
     }

@@ -131,6 +131,7 @@ fn settings(d: &Data) -> Settings {
             ("vertical_reader", flag(p.vertical_reader)),
             ("right_to_left", flag(p.right_to_left)),
             ("sidebar_collapsed", flag(p.sidebar_collapsed)),
+            ("anime", flag(p.anime)),
             ("auto_download", flag(p.auto_download)),
             ("reader_fullscreen", flag(p.reader_fullscreen)),
             ("chapters_oldest_first", flag(p.chapters_oldest_first)),
@@ -210,6 +211,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.vertical_reader = on("vertical_reader", p.vertical_reader);
     p.right_to_left = on("right_to_left", p.right_to_left);
     p.sidebar_collapsed = on("sidebar_collapsed", p.sidebar_collapsed);
+    p.anime = on("anime", p.anime);
     p.auto_download = on("auto_download", p.auto_download);
     p.reader_fullscreen = on("reader_fullscreen", p.reader_fullscreen);
     p.chapters_oldest_first = on("chapters_oldest_first", p.chapters_oldest_first);
@@ -751,6 +753,7 @@ mod tests {
                 vertical_reader: true,
                 right_to_left: true,
                 sidebar_collapsed: true,
+                anime: true,
                 auto_download: true,
                 fonts: [("ui".to_string(), "Inter".to_string())].into(),
                 reader_fullscreen: true,
