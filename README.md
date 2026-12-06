@@ -41,10 +41,20 @@ Builds for macOS, Windows and Linux (x64 and ARM64) come from the Build workflow
 | Platform | File |
 |-------|-------|
 | macOS | `.dmg` (drag Nano to Applications) |
-| Windows | `.zip` (unzip and run `nano-reader.exe`) |
-| Linux | `.flatpak` (`flatpak install nano-linux-x64.flatpak`), or a `.tar.gz` |
+| Windows | `.msi` (installs for your user without admin rights, with a Start menu entry and a desktop shortcut) |
+| Linux | `.flatpak` (`flatpak install nano-linux-x64.flatpak`) |
 
 The macOS app isn't signed yet. The first time, right-click it and choose Open, or run `xattr -cr /Applications/Nano.app`.
+
+### Portable
+
+Each platform also has a portable download (`nano-<platform>-portable.zip`, or `.tar.gz` on Linux). Unpack it anywhere, such as a USB drive. Your library, settings, extensions and downloads stay in a `data` folder inside it, so the whole folder can be moved. To update, move your `data` folder into the new copy.
+
+* The `data` folder holds your sync key and tracker sign-ins, so look after the drive.
+* A download only runs on the platform it was built for. The `data` folder can be moved between them.
+* On macOS, run `xattr -cr` on the unpacked folder before the first launch. macOS keeps the built-in browser's site data on the computer, so you may need to pass site checks again on another Mac.
+* On Linux, the portable build uses the system's WebKitGTK 4.1 and GTK 3, and needs a distribution as new as Ubuntu 24.04. The drive must allow running programs.
+* On Windows it needs the WebView2 runtime, which Windows 10 and 11 normally include.
 
 ## Building
 
@@ -61,6 +71,8 @@ cd ../app && cargo run --release
 Environment variables:
 * `NANO_HOST`: path to the extension host launcher, if it isn't the dev build in `host/`.
 * `NANO_DATA`: where Nano keeps its library, extensions and caches.
+
+A build with a `portable.txt` file beside the binary (in `Contents/Resources` for a macOS app) keeps them in a `data` folder instead.
 
 macOS is the most complete platform. On Windows the built-in web engine (WebView2) handles Cloudflare checks and extensions that drive a hidden WebView. On Linux the app builds and plain extensions work, but the hidden-WebView calls are not wired up yet.
 

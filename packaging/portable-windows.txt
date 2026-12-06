@@ -1,0 +1,18 @@
+Nano portable for Windows
+
+FIRST LAUNCH
+Extract the whole zip before opening Nano. Don't run it from inside the zip.
+Put the folder somewhere you can write to, so not in Program Files.
+Windows may warn about an unsigned app. Choose More info, then Run anyway.
+
+WHAT THE COMPUTER NEEDS
+Java is included. Nano also needs the Microsoft Edge WebView2 Runtime, which Windows 10 and 11 normally have.
+If Windows says VCRUNTIME140.dll is missing, install the Microsoft Visual C++ Redistributable.
+
+YOUR DATA
+Your library, settings, extensions and downloads are kept in the data folder here.
+To update, move your data folder into the new copy.
+
+LIMITS
+- This download only runs on Windows with the processor it was built for (x64 or ARM64). macOS and Linux need their own.
+- The data folder holds your sync key and tracker sign-ins without encryption, so look after the drive.

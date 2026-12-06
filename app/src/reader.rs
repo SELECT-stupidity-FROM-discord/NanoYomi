@@ -9,11 +9,12 @@ use gpui::{
     AnyElement, Bounds, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, canvas, div, img, list, prelude::FluentBuilder, px, relative, rgb, rgba,
+    UniformListScrollHandle, Window, canvas, div, img, list, point, prelude::FluentBuilder, px, relative, rgb, rgba,
     uniform_list,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,21 +23,15 @@ use std::time::{Duration, Instant};
 const COLUMN_MAX: f32 = 900.;
 const KEY_STEP: f32 = 120.;
 const WHEEL_STEP: f32 = 80.;
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 3.;
+const ZOOM_STEP: f32 = 0.25;
+pub const PAGE_GAPS: [(u32, &str); 4] = [(0, "None"), (8, "Small"), (16, "Medium"), (24, "Large")];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
     Paged,
     Vertical,
-}
-
-impl Mode {
-    /// How many pages to keep decoded behind and ahead.
-    fn window(self) -> (usize, usize) {
-        match self {
-            Mode::Paged => (1, 3),
-            Mode::Vertical => (2, 5), // strips are shorter than pages and scroll faster
-        }
-    }
 }
 
 pub enum ReaderEvent {
@@ -56,10 +51,16 @@ pub struct Reader {
     mode: Mode,
     /// Paged mode turns right to left: the left arrow and left side go forward.
     rtl: bool,
+    /// Paged mode shows two portrait pages side by side when available.
+    double_page: bool,
+    /// Space in px between side-by-side pages (double mode) and stacked pages (vertical mode).
+    page_gap: u32,
     strip: ListState,
     inflight: HashSet<usize>,
     /// Pages that failed. They're retried when the reader moves.
     failed: HashSet<usize>,
+    /// Pages already fetched since the reader last moved
+    fetched: HashSet<usize>,
     /// Bumped on chapter or mode change so late results get dropped.
     generation: u64,
     viewport: Size<Pixels>,
@@ -78,6 +79,15 @@ pub struct Reader {
     entered_fullscreen: bool,
     refit: bool,
     decoded_for: Size<Pixels>,
+    /// Page zoom, apart from the app's own
+    zoom: f32,
+    /// How far the zoomed page's centre sits from the window's centre
+    pan: Point<f32>,
+    shown: (usize, usize),
+    /// The zoom pages are decoded for, and the ones still waiting to be redone for it
+    decoded_zoom: f32,
+    stale: HashSet<usize>,
+    zoom_gen: u64,
 }
 
 impl EventEmitter<ReaderEvent> for Reader {}
@@ -99,6 +109,8 @@ impl Reader {
         let vertical = crate::demo_mode() == "vertical" || store.read(cx).prefs().vertical_reader;
         let mode = if vertical { Mode::Vertical } else { Mode::Paged };
         let rtl = store.read(cx).prefs().right_to_left;
+        let double_page = store.read(cx).prefs().double_page;
+        let page_gap = store.read(cx).prefs().page_gap;
         let mut this = Reader {
             source,
             cache,
@@ -110,9 +122,12 @@ impl Reader {
             page: 0,
             mode,
             rtl,
+            double_page,
+            page_gap,
             strip: ListState::new(0, ListAlignment::Top, px(1500.)),
             inflight: HashSet::new(),
             failed: HashSet::new(),
+            fetched: HashSet::new(),
             generation: 0,
             viewport: crate::titlebar::viewport(window),
             scale: window.scale_factor(),
@@ -129,6 +144,12 @@ impl Reader {
             entered_fullscreen: false,
             refit: false,
             decoded_for: crate::titlebar::viewport(window),
+            zoom: 1.,
+            pan: point(0., 0.),
+            shown: (usize::MAX, 0),
+            decoded_zoom: 1.,
+            stale: HashSet::new(),
+            zoom_gen: 0,
         };
         if this.store.read(cx).prefs().reader_fullscreen && !window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -154,6 +175,62 @@ impl Reader {
             window.toggle_fullscreen();
         }
         self.entered_fullscreen = false;
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        let ratio = zoom / self.zoom;
+        if ratio == 1. {
+            return;
+        }
+        self.zoom = zoom;
+        self.pan = point(self.pan.x * ratio, self.pan.y * ratio);
+        if self.mode == Mode::Vertical {
+            self.strip.remeasure();
+        }
+        self.chrome = true;
+        self.chrome_until = self.chrome_until.max(Instant::now() + Duration::from_secs(2));
+        self.schedule_hide(cx);
+
+        // Sharpen once the zoom settles, keeping the old pictures up until the new ones arrive
+        self.zoom_gen += 1;
+        let generation = self.zoom_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.zoom_gen == generation && this.zoom.max(1.) != this.decoded_zoom {
+                    this.decoded_zoom = this.zoom.max(1.);
+                    if !this.pages.is_empty() {
+                        this.stale = (0..this.pages.len()).collect();
+                        this.inflight.clear();
+                        this.generation += 1;
+                        this.sync(None, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Cmd or Ctrl with the wheel zooms, and otherwise the wheel moves around a zoomed page
+    fn on_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = ev.delta.pixel_delta(px(WHEEL_STEP));
+        if ev.modifiers.secondary(cx) {
+            cx.stop_propagation();
+            self.set_zoom(self.zoom * (f32::from(delta.y) / 600.).exp(), cx);
+            return;
+        }
+        self.pan.x += f32::from(delta.x);
+        match self.mode {
+            Mode::Paged => self.pan.y += f32::from(delta.y),
+            // GPUI scrolls 20 px per wheel notch, so notches glide and trackpads stay native
+            Mode::Vertical if !ev.delta.precise() => {
+                cx.stop_propagation();
+                self.glide_by(-f32::from(delta.y), cx);
+            }
+            Mode::Vertical => {}
+        }
+        cx.notify();
     }
 
     fn glide_by(&mut self, dy: f32, cx: &mut Context<Self>) {
@@ -211,6 +288,7 @@ impl Reader {
         self.chapter = index;
         self.pages.clear();
         self.page = 0;
+        self.stale.clear();
         self.inflight.clear();
         self.generation += 1;
         self.glide = 0.;
@@ -222,10 +300,11 @@ impl Reader {
         let chapter = self.chapters[index].clone();
         let title = self.manga["title"].as_str().unwrap_or_default().to_string();
         let url = chapter["url"].as_str().unwrap_or_default();
-        let unread = self.store.read(cx)
-        .get(&self.source.id, self.manga["url"].as_str().unwrap_or_default())
-        .is_some_and(|s| s.marks.get(url) == Some(&false));
-        let start = if unread { 0 } else { start };
+        let start = start_page(
+            self.store.read(cx).get(&self.source.id, self.manga["url"].as_str().unwrap_or_default()),
+            url,
+            start,
+        );
         cx.spawn(async move |this, cx| {
             // A downloaded chapter reads from disk, with no network at all.
             let local = { let (source, chapter) = (source.clone(), chapter.clone()); cx.background_executor().spawn(async move { crate::downloads::local_pages(&source, &title, &chapter) }).await };
@@ -275,7 +354,34 @@ impl Reader {
         }
     }
 
-    fn go(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+    fn window(&self) -> (usize, usize) {
+        match self.mode {
+            Mode::Paged if self.double_page => (2, 5),
+            Mode::Paged => (1, 3),
+            Mode::Vertical => (2, 5), // strips are shorter than pages and scroll faster
+        }
+    }
+
+    fn page_size(&self, i: usize, cx: &Context<Self>) -> Option<(u32, u32)> {
+        if i >= self.pages.len() {
+            return None;
+        }
+        self.cache.read(cx).size_of(&self.key(i))
+    }
+
+    /// Whether `self.page` is paired side by side with `self.page + 1`.
+    fn showing_pair(&self, cx: &Context<Self>) -> bool {
+        self.mode == Mode::Paged
+            && self.double_page
+            && self.page + 1 < self.pages.len()
+            && can_pair(self.page_size(self.page, cx), self.page_size(self.page + 1, cx))
+    }
+
+    fn last_visible(&self, cx: &Context<Self>) -> usize {
+        if self.showing_pair(cx) { self.page + 1 } else { self.page }
+    }
+
+    fn step_single(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.pages.is_empty() {
             return;
         }
@@ -292,6 +398,69 @@ impl Reader {
             self.sync(Some(window), cx);
             cx.notify();
         }
+    }
+
+    fn go(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pages.is_empty() {
+            return;
+        }
+        if self.mode != Mode::Paged || !self.double_page {
+            self.step_single(delta, window, cx);
+            return;
+        }
+        if delta > 0 {
+            let step = if self.showing_pair(cx) { 2 } else { 1 };
+            let next = self.page + step;
+            if next >= self.pages.len() {
+                self.next_chapter(cx);
+            } else {
+                self.page = next;
+                self.status = "Loading page…".into();
+                self.sync(Some(window), cx);
+                cx.notify();
+            }
+        } else if delta < 0 {
+            if self.page == 0 {
+                if self.chapter + 1 < self.chapters.len() {
+                    self.open_chapter(self.chapter + 1, usize::MAX, cx);
+                }
+            } else {
+                let prev = self.page_size(self.page - 1, cx);
+                let prev2 = self.page.checked_sub(2).and_then(|i| self.page_size(i, cx));
+                self.page = double_step_back(self.page, prev, prev2);
+                self.status = "Loading page…".into();
+                self.sync(Some(window), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_double_page(&mut self, double: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.double_page == double {
+            return;
+        }
+        self.double_page = double;
+        self.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.double_page = double));
+        self.sync(Some(window), cx);
+        cx.notify();
+    }
+
+    fn set_page_gap(&mut self, gap: u32, cx: &mut Context<Self>) {
+        if self.page_gap == gap {
+            return;
+        }
+        self.page_gap = gap;
+        self.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.page_gap = gap));
+        if self.mode == Mode::Vertical {
+            self.strip.remeasure();
+        }
+        self.chrome = true;
+        self.chrome_until = self.chrome_until.max(Instant::now() + Duration::from_secs(2));
+        self.schedule_hide(cx);
+    }
+
+    fn cycle_page_gap(&mut self, cx: &mut Context<Self>) {
+        self.set_page_gap(next_page_gap(self.page_gap), cx);
     }
 
     /// Which way the right arrow and the right side of the page turn.
@@ -314,6 +483,7 @@ impl Reader {
         self.mode = if self.mode == Mode::Paged { Mode::Vertical } else { Mode::Paged };
         let vertical = self.mode == Mode::Vertical;
         self.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.vertical_reader = vertical));
+        self.stale.clear();
         self.inflight.clear();
         self.generation += 1;
         self.glide = 0.;
@@ -331,7 +501,7 @@ impl Reader {
             return;
         }
         self.save_progress(cx);
-        let (behind, ahead) = self.mode.window();
+        let (behind, ahead) = self.window();
         let lo = self.page.saturating_sub(behind);
         let hi = (self.page + ahead).min(len - 1);
         let outside: Vec<String> = (0..len).filter(|i| *i < lo || *i > hi).map(|i| self.key(i)).collect();
@@ -340,6 +510,7 @@ impl Reader {
         drop_images(cx, window, released);
 
         self.failed.clear();
+        self.fetched.clear();
         self.load_next(cx);
     }
 
@@ -349,12 +520,14 @@ impl Reader {
         if len == 0 || !self.inflight.is_empty() {
             return;
         }
-        let (behind, ahead) = self.mode.window();
+        let (behind, ahead) = self.window();
         let lo = self.page.saturating_sub(behind);
         let hi = (self.page + ahead).min(len - 1);
-        let mut order = std::iter::once(self.page).chain(self.page + 1..=hi).chain(lo..self.page);
-        if let Some(i) = order.find(|i| !self.failed.contains(i) && !self.cache.read(cx).contains(&self.key(*i))) {
+        // Only the page on screen is fetched twice, so pages pushing each other out can't loop forever
+        let skip = |i: usize| self.failed.contains(&i) || (i != self.page && self.fetched.contains(&i));
+        if let Some(i) = next_fetch(self.cache.read(cx), self.page, lo..=hi, |i| self.key(i), |i| !skip(i), &self.stale) {
             self.inflight.insert(i);
+            self.fetched.insert(i);
             self.fetch_page(i, cx);
         }
     }
@@ -362,7 +535,7 @@ impl Reader {
     /// Saving the position also puts the series in History.
     fn save_progress(&mut self, cx: &mut Context<Self>) {
         let ch = &self.chapters[self.chapter];
-        let finished = !self.pages.is_empty() && self.page + 1 >= self.pages.len();
+        let finished = !self.pages.is_empty() && self.last_visible(cx) + 1 >= self.pages.len();
         let progress = Progress {
             chapter_url: ch["url"].as_str().unwrap_or_default().to_string(),
             chapter_name: ch["name"].as_str().unwrap_or("Chapter").to_string(),
@@ -373,8 +546,8 @@ impl Reader {
         let (source, manga, chapters) = (self.source.clone(), self.manga.clone(), self.chapters.clone());
         self.store.update(cx, |store, cx| {
             store.update(&source.id, &source.name, &manga, cx, |s| {
-                if s.chapters.len() != chapters.len() {
-                    s.chapters = chapters.to_vec();
+                if s.chapters.is_empty() {
+                    s.chapters = chapters;
                 }
                 if finished && !progress.chapter_url.is_empty() {
                     s.marks.insert(progress.chapter_url.clone(), true);
@@ -390,8 +563,8 @@ impl Reader {
         let key = self.key(i);
         let mode = self.mode;
         let (w, h) = match mode {
-            Mode::Paged => (f32::from(self.viewport.width) * self.scale, f32::from(self.viewport.height) * self.scale),
-            Mode::Vertical => (self.column_width() * self.scale, 0.),
+            Mode::Paged => (f32::from(self.viewport.width) * self.scale * self.decoded_zoom, f32::from(self.viewport.height) * self.scale * self.decoded_zoom),
+            Mode::Vertical => (self.column_width() * self.scale * self.decoded_zoom, 0.),
         };
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
@@ -443,13 +616,16 @@ impl Reader {
                     return; // the chapter or mode changed, so this page was never shown
                 }
                 this.inflight.remove(&i);
-                let (behind, ahead) = this.mode.window();
+                let (behind, ahead) = this.window();
                 match result {
                     Ok(picture) if i + behind >= this.page && i <= this.page + ahead => {
+                        this.stale.remove(&i);
                         let evicted = this.cache.update(cx, |c, _| c.insert(key, picture));
                         drop_images(cx, None, evicted);
                         if this.mode == Mode::Vertical {
                             this.strip.remeasure_items(i..i + 1);
+                        } else if this.double_page && i == this.page + 1 && this.last_visible(cx) + 1 >= this.pages.len() {
+                            this.save_progress(cx);
                         }
                     }
                     Ok(_) => {}
@@ -516,9 +692,11 @@ impl Reader {
         };
         let rail = div().absolute().bg(rgb(LINE));
         let rail = if vertical { rail.top_0().bottom_0().left(relative(0.5)).w(px(2.)).ml(px(-1.)) } else { rail.left_0().right_0().top(relative(0.5)).h(px(2.)).mt(px(-1.)) };
-        let dots = (0..n).filter(|i| i % step == 0 || *i == n - 1).map(|i| dot(i, 5., if i <= self.page { MUTED } else { LINE }));
+        let last_shown = self.last_visible(cx);
+        let dots = (0..n).filter(|i| i % step == 0 || *i == n - 1).map(|i| dot(i, 5., if i <= last_shown { MUTED } else { LINE }));
         let label = self.scrubbing.then(|| {
-            let l = div().absolute().font_family(crate::fonts::mono()).text_size(crate::u(12.)).text_color(rgb(TEXT)).bg(rgb(SURFACE)).px_1().rounded(crate::u(4.)).whitespace_nowrap().child(format!("{}", self.page + 1));
+            let text = if last_shown > self.page { format!("{}–{}", self.page + 1, last_shown + 1) } else { format!("{}", self.page + 1) };
+            let l = div().absolute().font_family(crate::fonts::mono()).text_size(crate::u(12.)).text_color(rgb(TEXT)).bg(rgb(SURFACE)).px_1().rounded(crate::u(4.)).whitespace_nowrap().child(text);
             if vertical { l.right(crate::u(30.)).top(at(self.page)).mt(crate::u(-9.)) } else { l.bottom(crate::u(22.)).left(at(self.page)).ml(crate::u(-12.)) }
         });
 
@@ -612,7 +790,11 @@ impl Reader {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.chapter_menu = false;
-                                this.open_chapter(i, 0, cx);
+                                let url = this.chapters[i]["url"].as_str().unwrap_or_default();
+                                let page = this.store.read(cx)
+                                    .get(&this.source.id, this.manga["url"].as_str().unwrap_or_default())
+                                    .map_or(0, |s| s.resume_page(url));
+                                this.open_chapter(i, page, cx);
                                 this.show_chrome(Duration::from_secs(3), cx);
                             }))
                     })
@@ -645,12 +827,23 @@ impl Reader {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // macOS leaves full screen on any Escape the app doesn't claim
+        if ev.keystroke.key == "escape" {
+            cx.stop_propagation();
+        }
         let screen = f32::from(self.viewport.height) * 0.85;
         match (self.mode, ev.keystroke.key.as_str()) {
+            (_, "=" | "+") => self.set_zoom(self.zoom + ZOOM_STEP, cx),
+            (_, "-") => self.set_zoom(self.zoom - ZOOM_STEP, cx),
+            (_, "0") => self.set_zoom(1., cx),
             (_, "escape") if self.chapter_menu => self.toggle_chapter_menu(cx),
             (_, "escape") => cx.emit(ReaderEvent::Close),
             (_, "v") => self.toggle_mode(window, cx),
+            (_, "g") if self.mode == Mode::Vertical || self.double_page => self.cycle_page_gap(cx),
             (_, "f") => window.toggle_fullscreen(),
+            (Mode::Paged, "d") => self.set_double_page(!self.double_page, window, cx),
+            (Mode::Paged, "right") if ev.keystroke.modifiers.shift => self.step_single(self.forward(), window, cx),
+            (Mode::Paged, "left") if ev.keystroke.modifiers.shift => self.step_single(-self.forward(), window, cx),
             (Mode::Paged, "right") => self.go(self.forward(), window, cx),
             (Mode::Paged, "left") => self.go(-self.forward(), window, cx),
             (Mode::Paged, "space" | "pagedown" | "down") => self.go(1, window, cx),
@@ -666,7 +859,7 @@ impl Reader {
     }
 
     fn strip_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let col = self.column_width();
+        let col = self.column_width() * self.zoom;
         if ix >= self.pages.len() {
             let label = if self.chapter > 0 { "Next chapter →" } else { "You're on the latest chapter" };
             let has_prev = self.chapter + 1 < self.chapters.len();
@@ -704,7 +897,14 @@ impl Reader {
                 .child(format!("Page {}", ix + 1))
                 .into_any_element(),
         };
-        div().w_full().flex().justify_center().child(body).into_any_element()
+        let gap = if ix + 1 < self.pages.len() { self.page_gap as f32 * self.zoom } else { 0. };
+        div()
+            .w_full()
+            .when(gap > 0., |d| d.pb(px(gap)))
+            .flex()
+            .justify_center()
+            .child(div().relative().flex_none().left(px(self.pan.x)).child(body))
+            .into_any_element()
     }
 
     /// NANO_DEMO reads forward every 700 ms and logs the image cache, to check memory stays flat.
@@ -738,6 +938,11 @@ impl Reader {
     }
 }
 
+fn start_page(series: Option<&crate::store::Series>, url: &str, start: usize) -> usize {
+    let reset = series.is_some_and(|s| s.marks.get(url) == Some(&false) && !s.chapter_progress.contains_key(url));
+    if reset { 0 } else { start }
+}
+
 fn glide_step(remaining: f32, dt: f32) -> f32 {
     remaining * (1. - (-dt.min(0.05) / 0.09).exp())
 }
@@ -751,9 +956,68 @@ fn dot_step(length: f32, n: usize) -> usize {
     [1, 2, 5, 10, 20, 50, 100].into_iter().find(|k| *k as f32 * gap >= 7.).unwrap_or(100)
 }
 
+/// Keeps a page that's bigger than the window from being dragged past its edges, and centres a smaller one
+fn clamp_pan(pan: f32, content: f32, view: f32) -> f32 {
+    let room = ((content - view) / 2.).max(0.);
+    pan.clamp(-room, room)
+}
+
+/// The next page to fetch, the one on screen first and then ahead before behind
+fn next_fetch(
+    cache: &ImageCache,
+    page: usize,
+    window: RangeInclusive<usize>,
+    key: impl Fn(usize) -> String,
+    allowed: impl Fn(usize) -> bool,
+    stale: &HashSet<usize>,
+) -> Option<usize> {
+    let held: Vec<usize> = window.clone().filter_map(|i| cache.bytes_of(&key(i))).collect();
+    // Preloading into a full cache would push out other pages of this window
+    let full = held.iter().sum::<usize>() + held.iter().max().copied().unwrap_or(0) > cache.budget();
+    std::iter::once(page)
+        .chain(page + 1..=*window.end())
+        .chain(*window.start()..page)
+        .filter(|&i| !full || i == page || i == page + 1)
+        .find(|&i| allowed(i) && (stale.contains(&i) || !cache.contains(&key(i))))
+}
+
+fn is_wide((w, h): (u32, u32)) -> bool {
+    w > h
+}
+
+/// Two pages pair side by side only when both are decoded and neither is a landscape spread.
+fn can_pair(first: Option<(u32, u32)>, second: Option<(u32, u32)>) -> bool {
+    matches!((first, second), (Some(a), Some(b)) if !is_wide(a) && !is_wide(b))
+}
+
+/// Which page turning backward lands on in double-page mode, without skipping a solo wide spread.
+fn double_step_back(page: usize, prev: Option<(u32, u32)>, prev2: Option<(u32, u32)>) -> usize {
+    if page <= 1 {
+        0
+    } else if can_pair(prev2, prev) {
+        page - 2
+    } else {
+        page - 1
+    }
+}
+
 fn fit_width((w, h): (u32, u32), viewport: Size<Pixels>) -> f32 {
     let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
     w as f32 * (vw / w.max(1) as f32).min(vh / h.max(1) as f32)
+}
+
+fn next_page_gap(current: u32) -> u32 {
+    PAGE_GAPS.iter().map(|(g, _)| *g).find(|&g| g > current).unwrap_or(0)
+}
+
+/// Fits two pages side by side with `gap` px between them at a shared height inside `viewport`. Returns `(left_w, right_w, height)`.
+fn fit_pair((lw, lh): (u32, u32), (rw, rh): (u32, u32), gap: f32, viewport: Size<Pixels>) -> (f32, f32, f32) {
+    let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+    let lr = lw as f32 / lh.max(1) as f32;
+    let rr = rw as f32 / rh.max(1) as f32;
+    let avail_w = (vw - gap.max(0.)).max(1.);
+    let h = vh.min(avail_w / (lr + rr).max(1e-4));
+    (h * lr, h * rr, h)
 }
 
 /// Sizes every tile explicitly. GPUI's own aspect ratio let tall pages run past the window.
@@ -795,6 +1059,15 @@ impl Render for Reader {
             }
         }
 
+        // A newly turned page starts at its top
+        if self.shown != (self.chapter, self.page) {
+            self.shown = (self.chapter, self.page);
+            self.pan.y = 1e9;
+        }
+        if self.mode == Mode::Vertical {
+            self.pan.x = clamp_pan(self.pan.x, self.column_width() * self.zoom, f32::from(self.viewport.width));
+        }
+
         // In vertical mode the reading position is the page at the top.
         if self.mode == Mode::Vertical && len > 0 {
             let at_end = self.strip.bounds_for_item(len).is_some_and(|b| b.bottom() <= self.strip.viewport_bounds().bottom() + px(1.));
@@ -807,19 +1080,55 @@ impl Render for Reader {
 
         let body: AnyElement = match self.mode {
             Mode::Paged => {
-                let picture = if len == 0 { None } else { self.cache.update(cx, |c, _| c.get(&self.key(self.page))) };
-                match picture {
-                    Some(picture) => {
-                        let width = fit_width(picture_size(&picture), self.viewport);
+                let first = if len == 0 { None } else { self.cache.update(cx, |c, _| c.get(&self.key(self.page))) };
+                let second = if first.is_some() && self.showing_pair(cx) {
+                    self.cache.update(cx, |c, _| c.get(&self.key(self.page + 1)))
+                } else {
+                    None
+                };
+                match (first, second) {
+                    (Some(a), Some(b)) => {
+                        let (left_pic, right_pic) = if self.rtl { (b, a) } else { (a, b) };
+                        let base_gap = self.page_gap as f32;
+                        let (lw, rw, h) = fit_pair(picture_size(&left_pic), picture_size(&right_pic), base_gap, self.viewport);
+                        let (lw, rw, h, gap) = (lw * self.zoom, rw * self.zoom, h * self.zoom, base_gap * self.zoom);
+                        self.pan.x = clamp_pan(self.pan.x, lw + rw + gap, f32::from(self.viewport.width));
+                        self.pan.y = clamp_pan(self.pan.y, h, f32::from(self.viewport.height));
                         div()
                             .size_full()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(picture_element(&picture, width))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .when(gap > 0., |d| d.gap(px(gap)))
+                                    .left(px(self.pan.x))
+                                    .top(px(self.pan.y))
+                                    .child(picture_element(&left_pic, lw))
+                                    .child(picture_element(&right_pic, rw)),
+                            )
                             .into_any_element()
                     }
-                    None => div()
+                    (Some(picture), None) => {
+                        let (w, h) = picture_size(&picture);
+                        let width = fit_width((w, h), self.viewport) * self.zoom;
+                        self.pan.x = clamp_pan(self.pan.x, width, f32::from(self.viewport.width));
+                        self.pan.y = clamp_pan(self.pan.y, width * h as f32 / w.max(1) as f32, f32::from(self.viewport.height));
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().relative().flex_none().left(px(self.pan.x)).top(px(self.pan.y)).child(picture_element(&picture, width)))
+                            .into_any_element()
+                    }
+                    _ => div()
                         .size_full()
                         .flex()
                         .items_center()
@@ -839,46 +1148,58 @@ impl Render for Reader {
                 .into_any_element(),
             Mode::Vertical => {
                 let this = cx.entity();
-                let entity = this.downgrade();
-                // GPUI scrolls 20 px per wheel notch, so notches glide and trackpads stay native
-                let wheel = canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    let e = entity.clone();
-                    window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture && !ev.delta.precise() && bounds.contains(&ev.position) && e.read_with(cx, |r, _| !r.chapter_menu).unwrap_or(false) {
-                            cx.stop_propagation();
-                            let dy = -f32::from(ev.delta.pixel_delta(px(WHEEL_STEP)).y);
-                            let _ = e.update(cx, |r, cx| r.glide_by(dy, cx));
-                        }
-                    });
-                })
-                .absolute()
-                .size_full();
                 div()
                     .id("strip")
                     .size_full()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_chrome(cx)))
                     .child(list(self.strip.clone(), move |ix, _window, cx| this.update(cx, |this, cx| this.strip_item(ix, cx))).size_full())
-                    .child(wheel)
                     .into_any_element()
             }
         };
 
         let chapter: SharedString = self.chapters[self.chapter]["name"].as_str().unwrap_or("Chapter").to_string().into();
-        let position = if len == 0 { String::new() } else { format!("p.{} / {}", self.page + 1, len) };
-        let keys = match self.mode {
-            Mode::Paged => "← → turn · V mode · F fullscreen · esc close",
-            Mode::Vertical => "↑ ↓ scroll · ← → chapter · V mode · F fullscreen · esc close",
+        let last_shown = self.last_visible(cx);
+        let position = if len == 0 {
+            String::new()
+        } else if last_shown > self.page {
+            format!("p.{}–{} / {}", self.page + 1, last_shown + 1, len)
+        } else {
+            format!("p.{} / {}", self.page + 1, len)
         };
+        let keys = match self.mode {
+            Mode::Paged if self.double_page => "← → turn · + − zoom · D double · G gap · V mode · F fullscreen · esc close",
+            Mode::Paged => "← → turn · + − zoom · D double · V mode · F fullscreen · esc close",
+            Mode::Vertical => "↑ ↓ scroll · ← → chapter · + − zoom · G gap · V mode · F fullscreen · esc close",
+        };
+        let entity = cx.entity().downgrade();
+        let wheel = canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let e = entity.clone();
+            window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && bounds.contains(&ev.position) && e.read_with(cx, |r, _| !r.chapter_menu).unwrap_or(false) {
+                    let _ = e.update(cx, |r, cx| r.on_wheel(ev, cx));
+                }
+            });
+        })
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
 
         let mut root = div()
             .id("reader")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            // The app's zoom shortcuts stop here while reading, so only the page changes size
+            .on_action(cx.listener(|this, _: &crate::ZoomIn, _, cx| this.set_zoom(this.zoom + ZOOM_STEP, cx)))
+            .on_action(cx.listener(|this, _: &crate::ZoomOut, _, cx| this.set_zoom(this.zoom - ZOOM_STEP, cx)))
+            .on_action(cx.listener(|this, _: &crate::ZoomReset, _, cx| this.set_zoom(1., cx)))
+            .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, _, cx| this.set_zoom(this.zoom * (1. + ev.delta), cx)))
             .size_full()
             .relative()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .child(body);
+            .child(body)
+            .child(wheel);
         if self.mode == Mode::Paged {
             root = root
                 .child(
@@ -936,6 +1257,8 @@ impl Render for Reader {
         };
         let (has_prev, has_next) = (self.chapter + 1 < self.chapters.len(), self.chapter > 0);
         let paged = self.mode == Mode::Paged;
+        let show_gap = !paged || self.double_page;
+        let gap_label = if self.page_gap == 0 { "Gap".to_string() } else { format!("Gap {}", self.page_gap) };
         let corner = |id: &'static str| div().id(id).absolute().bottom(crate::u(28.)).flex().flex_col().gap_1().font_family(crate::fonts::mono()).text_size(crate::u(12.)).text_color(rgb(FAINT)).bg(rgba(0x0D0C0BB0)).px_2().py_1().rounded(crate::u(4.));
         let hover = |this: &mut Self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>| {
             if *hovered {
@@ -981,6 +1304,38 @@ impl Render for Reader {
                                 }
                             },
                         )))
+                        .when(paged, |d| {
+                            d.child(div().w(px(1.)).h(crate::u(20.)).mx(crate::u(4.)).bg(rgb(LINE)))
+                                .child(mode_button("single", "Single", !self.double_page).on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_double_page(false, window, cx)
+                                })))
+                                .child(mode_button("double", "Double", self.double_page).on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_double_page(true, window, cx)
+                                })))
+                        })
+                        .when(show_gap, |d| {
+                            d.when(!paged, |d| d.child(div().w(px(1.)).h(crate::u(20.)).mx(crate::u(4.)).bg(rgb(LINE))))
+                                .child(mode_button("page-gap", "", self.page_gap > 0).child(gap_label).on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cycle_page_gap(cx)
+                                })))
+                        })
+                        .child(div().w(px(1.)).h(crate::u(20.)).mx(crate::u(4.)).bg(rgb(LINE)))
+                        .child(mode_button("zoom-out", "−", false).when(self.zoom <= ZOOM_MIN, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_zoom(this.zoom - ZOOM_STEP, cx)
+                        })))
+                        .child(mode_button("zoom-reset", "", false).child(format!("{:.0}%", self.zoom * 100.)).on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_zoom(1., cx)
+                        })))
+                        .child(mode_button("zoom-in", "+", false).when(self.zoom >= ZOOM_MAX, |d| d.opacity(0.3)).on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.set_zoom(this.zoom + ZOOM_STEP, cx)
+                        })))
+                        .child(div().w(px(1.)).h(crate::u(20.)).mx(crate::u(4.)).bg(rgb(LINE)))
                         .child(mode_button("close", "Close", false).on_click(cx.listener(|_, _, _, cx| cx.emit(ReaderEvent::Close)))),
                 ),
             )
@@ -992,6 +1347,32 @@ mod tests {
     use gpui::{px, size};
 
     #[test]
+    fn start_page_resets_unstarted_unread_mark_but_resumes_in_progress() {
+        let mut s = crate::store::Series::new("1".into(), "S".into(), serde_json::json!({ "url": "/m" }));
+        s.set_progress(crate::store::Progress {
+            chapter_url: "/c1".into(),
+            chapter_name: "Ch.1".into(),
+            page: 9,
+            pages: 20,
+            at: 100,
+        });
+
+        // Marked unread: chapter_progress is cleared, while s.progress still points to /c1 at page 9.
+        s.mark(&["/c1".into()], false);
+        assert_eq!(super::start_page(Some(&s), "/c1", 9), 0);
+
+        // Partially read after being marked unread: marks["/c1"] is still false, but chapter_progress is set.
+        s.set_progress(crate::store::Progress {
+            chapter_url: "/c1".into(),
+            chapter_name: "Ch.1".into(),
+            page: 5,
+            pages: 20,
+            at: 200,
+        });
+        assert_eq!(super::start_page(Some(&s), "/c1", 5), 5);
+    }
+
+    #[test]
     fn glide_eats_a_share_and_settles() {
         assert_eq!(super::glide_step(100., 0.), 0.);
         let (mut left, mut frames) = (-100f32, 0);
@@ -1000,6 +1381,14 @@ mod tests {
             frames += 1;
         }
         assert!(left <= 0. && frames < 60);
+    }
+
+    #[test]
+    fn zoomed_pages_pan_only_as_far_as_their_edges() {
+        assert_eq!(super::clamp_pan(500., 800., 1000.), 0.);
+        assert_eq!(super::clamp_pan(500., 1600., 1000.), 300.);
+        assert_eq!(super::clamp_pan(-1e9, 1600., 1000.), -300.);
+        assert_eq!(super::clamp_pan(100., 1600., 1000.), 100.);
     }
 
     #[test]
@@ -1018,5 +1407,57 @@ mod tests {
         assert!((w - 266.666).abs() < 0.01 && w * 3. <= 800.01);
         assert_eq!(super::fit_width((3000, 1000), window), 1280.);
         assert!((super::fit_width((400, 600), window) * 1.5 - 800.).abs() < 0.01);
+    }
+
+    #[test]
+    fn preloading_stops_when_the_window_does_not_fit_the_cache() {
+        let picture = || std::sync::Arc::new(vec![std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(10, 10))]))]);
+        // Room for five of the eight pages in the window
+        let mut cache = crate::images::ImageCache::new(5 * 400);
+        let (key, none) = (|i: usize| i.to_string(), std::collections::HashSet::new());
+        let mut loads = 0;
+        while let Some(i) = super::next_fetch(&cache, 2, 0..=7, key, |_| true, &none) {
+            cache.insert(key(i), picture());
+            loads += 1;
+            assert!(loads <= 5, "page {i} pushed another page of the window out");
+        }
+        assert!((2..=6).all(|i| cache.contains(&key(i))));
+    }
+
+    #[test]
+    fn double_pages_pair_fit_and_step_around_wide_spreads() {
+        let portrait = Some((1000, 1500));
+        let wide = Some((2000, 1400));
+        assert!(super::can_pair(portrait, portrait));
+        assert!(!super::can_pair(wide, portrait));
+        assert!(!super::can_pair(portrait, wide));
+        assert!(!super::can_pair(portrait, None));
+
+        // Stepping backward skips two portrait pages, or lands on a solo wide spread.
+        assert_eq!(super::double_step_back(4, portrait, portrait), 2);
+        assert_eq!(super::double_step_back(3, wide, portrait), 2);
+        assert_eq!(super::double_step_back(3, portrait, wide), 2);
+        assert_eq!(super::double_step_back(1, portrait, None), 0);
+        // A page that isn't decoded yet could be wide, so only one page back.
+        assert_eq!(super::double_step_back(4, None, portrait), 3);
+        assert_eq!(super::double_step_back(4, portrait, None), 3);
+
+        // Height-constrained pair on a wide window: both share full height.
+        let (lw, rw, h) = super::fit_pair((1000, 1500), (1000, 1500), 0., size(px(1440.), px(900.)));
+        assert!((h - 900.).abs() < 0.01 && (lw - 600.).abs() < 0.01 && (rw - 600.).abs() < 0.01);
+
+        // Width-constrained pair on a narrow window: combined width equals viewport width.
+        let (lw, rw, h) = super::fit_pair((1000, 1500), (1000, 1500), 0., size(px(1000.), px(900.)));
+        assert!((lw + rw - 1000.).abs() < 0.01 && (h - 750.).abs() < 0.01);
+
+        // Width-constrained pair with a 20px gap: pages + gap fit inside the viewport width.
+        let (lw, rw, h) = super::fit_pair((1000, 1500), (1000, 1500), 20., size(px(1000.), px(900.)));
+        assert!((lw + rw + 20. - 1000.).abs() < 0.01 && (h - 735.).abs() < 0.01);
+
+        // Page gap cycles through presets and wraps back to 0.
+        assert_eq!(super::next_page_gap(0), 8);
+        assert_eq!(super::next_page_gap(8), 16);
+        assert_eq!(super::next_page_gap(16), 24);
+        assert_eq!(super::next_page_gap(24), 0);
     }
 }

@@ -5,10 +5,10 @@ use crate::u;
 use crate::covers::{Covers, Fetch};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
-use crate::store::{Store, default_hidden, now_ms, scanlator_counts, visible_chapters};
-use crate::{ACCENT_TEXT, BODY, FAINT, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
+use crate::store::{ChapterProgress, Store, default_hidden, now_ms, scanlator_counts, visible_chapters};
+use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, Source, TEXT, heading, pill};
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Corners, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Corners, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ListAlignment, ListState, ObjectFit, ParentElement, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, canvas, div, fill, img, list, point, prelude::FluentBuilder,
     px, relative, rgb, size,
@@ -18,6 +18,11 @@ use std::sync::Arc;
 
 const DATE_W: f32 = 96.;
 const PAD: f32 = 24.;
+/// Tags shown before the rest are folded away.
+const TAGS_SHOWN: usize = 6;
+/// A description longer than this is folded to DESC_FOLD_H until opened, and can be folded again.
+const DESC_FOLD_CHARS: usize = 240;
+const DESC_FOLD_H: f32 = 84.;
 /// The series panel's width beside the grid.
 pub const PANEL: f32 = 440.;
 
@@ -48,6 +53,11 @@ pub struct MangaView {
     /// Hidden scanlators. Until the user picks, only the main group shows.
     hidden: Vec<String>,
     chosen: bool,
+    tags_open: bool,
+    desc_open: bool,
+    /// Counts toggles so each one restarts the animation, and the text's full height once drawn.
+    desc_moves: usize,
+    desc_full: std::rc::Rc<std::cell::Cell<f32>>,
     /// `menu_closed` stops the click that closed the menu from reopening it.
     menu: bool,
     menu_closed: Option<std::time::Instant>,
@@ -60,8 +70,10 @@ pub struct MangaView {
     zoom_seen: f32,
     items: Vec<Item>,
     status: SharedString,
+    updating: bool,
     /// Read state of each chapter in `visible`, and the bookmarked urls, from the saved record.
     read: Vec<bool>,
+    partial: Vec<Option<ChapterProgress>>,
     bookmarks: std::collections::BTreeSet<String>,
     /// Folder names of the chapters on disk.
     downloaded: std::collections::HashSet<String>,
@@ -83,6 +95,15 @@ pub struct MangaView {
     built: Option<u64>,
     /// The search text the rows are filtered by.
     query: String,
+    groups: Vec<(String, usize)>,
+    desc_blocks: Vec<crate::rich::Block>,
+    dl_completed_gen: u64,
+    had_active_downloads: bool,
+    /// The download choices beside the chapter sort, and when they last closed
+    dl_menu: bool,
+    dl_closed: Option<std::time::Instant>,
+    /// How far each tracker icon's colour has filled, for the ones that have been hovered
+    link_fills: std::collections::HashMap<i64, Fill>,
     _subs: Vec<Subscription>,
 }
 
@@ -99,10 +120,15 @@ impl MangaView {
     }
 
     fn build(source: Source, cache: Entity<ImageCache>, store: Entity<Store>, manga: Value, local: Option<Vec<Value>>, cx: &mut Context<Self>) -> Self {
+        let is_local = local.is_some();
         // Saved series show their stored chapters straight away until the update below lands.
         let saved = store.read(cx).get(&source.id, manga["url"].as_str().unwrap_or_default()).cloned();
         let search = cx.new(|cx| TextInput::new("Search chapters…", cx));
         let downloads = crate::downloads::get(cx);
+        let (dl_completed_gen, had_active_downloads) = {
+            let dl = downloads.read(cx);
+            (dl.completed_gen, dl.touches_series(&source.id, manga["title"].as_str().unwrap_or_default()))
+        };
         let subs = vec![
             cx.observe(&store, |this, _, cx| this.changed(cx)),
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
@@ -114,58 +140,33 @@ impl MangaView {
                     this.changed(cx);
                 }
             }),
-            cx.observe(&downloads, |this, _, cx| this.refresh_downloaded(cx)),
+            cx.observe(&downloads, |this, downloads, cx| this.on_downloads(downloads, cx)),
         ];
-        let call_source = source.clone();
-        let request = json!({ "manga": manga, "chapters": [] });
-        let installed = source.installed && local.is_none();
-        cx.spawn(async move |this, cx| {
-            if !installed {
-                return; // extension's gone, so show what was saved
-            }
-            let result = call_source.call(cx, "update", request).await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(v) => {
-                        this.manga = v["manga"].clone();
-                        this.chapters = Arc::new(v["chapters"].as_array().cloned().unwrap_or_default());
-                        if !this.chosen {
-                            let reading = this.store.read(cx).get(&this.source.id, this.url()).and_then(|s| s.progress.as_ref().map(|p| p.chapter_url.clone()));
-                            this.hidden = default_hidden(&this.chapters, reading.as_deref());
-                        }
-                        this.changed(cx);
-                        this.status = "".into();
-                        this.save(cx, |_| {});
-                        if crate::demo().is_some() && !this.chapters.is_empty() && !crate::demo_mode().starts_with("series") {
-                            cx.emit(MangaEvent::Read { chapters: this.chapters.clone(), index: this.chapters.len() - 1, page: 0 });
-                        }
-                    }
-                    Err(e) => this.status = e.into(),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        let status = if local.is_some() {
+        let status = if is_local {
             String::new()
         } else if !source.installed {
             format!("{} isn't installed. Showing what was saved.", source.name)
-        } else if saved.is_some() {
-            String::new()
         } else {
-            "loading chapters…".into()
+            String::new()
         };
         let downloaded = crate::downloads::downloaded(&source, manga["title"].as_str().unwrap_or_default());
-        MangaView {
+        let chapters = local.map(Arc::new).or_else(|| saved.as_ref().map(|s| s.chapters.clone())).unwrap_or_default();
+        let groups = scanlator_counts(&chapters);
+        let desc_blocks = manga["description"].as_str().filter(|t| !t.trim().is_empty()).map(crate::rich::parse).unwrap_or_default();
+        let mut view = MangaView {
             source,
             cache,
             store,
             covers: Covers::default(),
             manga,
-            chapters: Arc::new(local.clone().or_else(|| saved.as_ref().map(|s| s.chapters.clone())).unwrap_or_default()),
-            hidden: if local.is_some() { vec![] } else { saved.as_ref().map(|s| s.hidden()).unwrap_or_default() },
-            chosen: local.is_some() || saved.as_ref().is_some_and(|s| s.scanlators_chosen),
-            local: local.is_some(),
+            chapters,
+            hidden: if is_local { vec![] } else { saved.as_ref().map(|s| s.hidden()).unwrap_or_default() },
+            chosen: is_local || saved.as_ref().is_some_and(|s| s.scanlators_chosen),
+            tags_open: false,
+            desc_open: false,
+            desc_moves: 0,
+            desc_full: Default::default(),
+            local: is_local,
             // NANO_DEMO_MODE=series-menu opens with the scanlator menu shown (for testing).
             menu: crate::demo_mode() == "series-menu",
             menu_closed: None,
@@ -176,6 +177,7 @@ impl MangaView {
             list: ListState::new(0, ListAlignment::Top, u(800.)),
             items: vec![],
             read: vec![],
+            partial: vec![],
             bookmarks: Default::default(),
             row_menu: None,
             cat_menu: false,
@@ -191,8 +193,60 @@ impl MangaView {
             data_gen: 0,
             built: None,
             query: String::new(),
+            groups,
+            desc_blocks,
+            dl_completed_gen,
+            had_active_downloads,
+            dl_menu: false,
+            dl_closed: None,
+            link_fills: Default::default(),
+            updating: false,
             _subs: subs,
+        };
+        view.update(cx);
+        view
+    }
+
+    fn update(&mut self, cx: &mut Context<Self>) {
+        if self.updating || self.local || !self.source.installed {
+            return; // extension's gone, so show what was saved
         }
+        let saved = self.store.read(cx).get(&self.source.id, self.url()).map(|s| s.manga.clone());
+        let request = json!({ "manga": saved.as_ref().unwrap_or(&self.manga), "chapters": &*self.chapters });
+        let source = self.source.clone();
+        self.updating = true;
+        self.status = if self.chapters.is_empty() { "loading chapters…".into() } else { "".into() };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = source.call(cx, "update", request).await;
+            let _ = this.update(cx, |this, cx| {
+                this.updating = false;
+                match result {
+                    Ok(v) => {
+                        this.manga = v["manga"].clone();
+                        this.desc_blocks = this.manga["description"].as_str().filter(|t| !t.trim().is_empty()).map(crate::rich::parse).unwrap_or_default();
+                        this.chapters = Arc::new(v["chapters"].as_array().cloned().unwrap_or_default());
+                        this.groups = scanlator_counts(&this.chapters);
+                        if !this.chosen {
+                            let reading = this.store.read(cx).get(&this.source.id, this.url()).and_then(|s| s.progress.as_ref().map(|p| p.chapter_url.clone()));
+                            this.hidden = default_hidden(&this.chapters, reading.as_deref());
+                        }
+                        this.changed(cx);
+                        this.status = "".into();
+                        this.save(cx, |_| {});
+                        if crate::demo().is_some() && !this.chapters.is_empty() && !crate::demo_mode().starts_with("series") {
+                            let last = this.chapters.len() - 1;
+                            let url = this.chapters[last]["url"].as_str().unwrap_or_default();
+                            let page = this.store.read(cx).get(&this.source.id, this.url()).map_or(0, |s| s.resume_page(url));
+                            cx.emit(MangaEvent::Read { chapters: this.chapters.clone(), index: last, page });
+                        }
+                    }
+                    Err(e) => this.status = e.into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Saves details, chapters and the filter to the series' record. `force` creates the record.
@@ -203,7 +257,7 @@ impl MangaView {
             if store.get(&source.id, manga["url"].as_str().unwrap_or_default()).is_some() {
                 store.update(&source.id, &source.name, &manga, cx, |s| {
                     s.manga = manga.clone();
-                    s.chapters = chapters.to_vec();
+                    s.chapters = chapters;
                     s.hidden_scanlators = hidden;
                     s.scanlators_chosen = chosen;
                     f(s);
@@ -214,10 +268,14 @@ impl MangaView {
 
     fn toggle_library(&mut self, cx: &mut Context<Self>) {
         let (source, manga) = (self.source.clone(), self.manga.clone());
-        let was = self.store.read(cx).get(&self.source.id, self.url()).is_some_and(|s| s.in_library);
+        if self.store.read(cx).get(&self.source.id, self.url()).is_some_and(|s| s.in_library) {
+            self.save(cx, |_| {});
+            let url = self.url().to_string();
+            return self.store.update(cx, |store, cx| store.remove_from_library(&source.id, &url, cx));
+        }
         self.store.update(cx, |store, cx| store.update(&source.id, &source.name, &manga, cx, |s| s.in_library = true));
         self.save(cx, |s| {
-            s.in_library = !was;
+            s.in_library = true;
             s.added_at = now_ms();
         });
     }
@@ -244,6 +302,35 @@ impl MangaView {
     fn refresh_downloaded(&mut self, cx: &mut Context<Self>) {
         self.downloaded = crate::downloads::downloaded(&self.source, &self.title());
         self.changed(cx);
+    }
+
+    fn on_downloads(&mut self, downloads: Entity<crate::downloads::Downloads>, cx: &mut Context<Self>) {
+        let title = self.title();
+        let (completed_gen, last_completed, touches) = {
+            let dl = downloads.read(cx);
+            (dl.completed_gen, dl.last_completed.clone(), dl.touches_series(&self.source.id, &title))
+        };
+        let mut notify = false;
+        if completed_gen != self.dl_completed_gen {
+            self.dl_completed_gen = completed_gen;
+            if let Some((sid, t, ch_name)) = last_completed
+                && sid == self.source.id
+                && t == title
+            {
+                self.downloaded.insert(ch_name);
+                if self.local {
+                    self.data_gen += 1;
+                }
+                notify = true;
+            }
+        }
+        if touches || self.had_active_downloads {
+            self.had_active_downloads = touches;
+            notify = true;
+        }
+        if notify {
+            cx.notify();
+        }
     }
 
     /// Something the chapter rows are built from changed.
@@ -279,14 +366,36 @@ impl MangaView {
 
     fn open_tracking(&mut self, cx: &mut Context<Self>) {
         let key = (self.source.id.clone(), self.url().to_string());
-        let (store, title) = (self.store.clone(), self.title());
-        let view = cx.new(|cx| crate::tracking::Tracking::new(store, key, title, cx));
+        let (store, cache, title) = (self.store.clone(), self.cache.clone(), self.title());
+        let view = cx.new(|cx| crate::tracking::Tracking::new(store, cache, key, title, cx));
         self._subs.push(cx.subscribe(&view, |this, _, _: &crate::tracking::Close, cx| {
             this.tracking = None;
             cx.notify();
         }));
         self.tracking = Some(view);
         cx.notify();
+    }
+
+    pub fn close_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.tracking.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.dl_menu {
+            self.dl_menu = false;
+            cx.notify();
+            return true;
+        }
+        if self.menu {
+            self.menu = false;
+            cx.notify();
+            return true;
+        }
+        if self.row_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn url_of(&self, i: usize) -> String {
@@ -345,6 +454,58 @@ impl MangaView {
         cx.notify();
     }
 
+    /// An icon per tracker, opening the linked entry, or else a search for the title
+    fn tracker_links(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tracks = self.store.read(cx).get(&self.source.id, self.url()).map(|s| s.tracks.clone()).unwrap_or_default();
+        let title = self.title();
+        div().w_full().flex().justify_center().gap(u(18.)).children(crate::track::TRACKERS.map(|tracker| {
+            // Synced entries can come from elsewhere, so only web addresses are opened
+            let entry = tracks
+                .iter()
+                .find(|t| t.tracker == tracker && (t.url.starts_with("https://") || t.url.starts_with("http://")))
+                .map(|t| t.url.clone());
+            let linked = entry.is_some();
+            let url = entry.unwrap_or_else(|| crate::track::search_url(tracker, &title));
+            let tip = format!("{} {}", if linked { "Open on" } else { "Search" }, crate::track::name(tracker));
+            let (plain, colour) = crate::track::icons(tracker);
+            let fill = self.link_fills.get(&tracker).copied();
+            let layer = div().absolute().top_0().left_0().size_full();
+            let colour = match fill {
+                None => layer.into_any_element(),
+                Some(f) if f.since.elapsed() >= FILL => layer.when(f.over, |d| d.child(ink(colour, 1.))).into_any_element(),
+                Some(f) => layer
+                    .with_animation(("tracker-fill", tracker as usize * 100_000 + f.moves), gpui::Animation::new(FILL).with_easing(gpui::ease_in_out), move |d, t| d.child(ink(colour, f.from + (f.target() - f.from) * t)))
+                    .into_any_element(),
+            };
+            div()
+                .id(("tracker-link", tracker as usize))
+                .relative()
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let last = this.link_fills.get(&tracker).copied();
+                    let next = Fill { over: *over, moves: last.map_or(0, |f| f.moves + 1), from: last.map_or(0., |f| f.now()), since: std::time::Instant::now() };
+                    this.link_fills.insert(tracker, next);
+                    cx.notify();
+                }))
+                .flex_none()
+                .size(u(28.))
+                .rounded(u(8.))
+                .bg(rgb(0xB5AD9F))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(if plain.ends_with(".svg") {
+                    gpui::svg().path(plain).size(u(24.)).text_color(rgb(crate::BG)).into_any_element()
+                } else {
+                    img(plain).size(u(28.)).rounded(u(8.)).into_any_element()
+                })
+                .child(colour)
+                .when(linked, |d| d.child(div().absolute().bottom(u(-3.)).right(u(-3.)).size(u(10.)).rounded(u(5.)).border_2().border_color(rgb(crate::PANEL_BG)).bg(rgb(crate::ACCENT))))
+                .tooltip(move |_, cx| cx.new(|_| crate::Tip(tip.clone().into())).into())
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        }))
+    }
+
     fn categories_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let all = self.store.read(cx).categories();
         let mine = self.store.read(cx).get(&self.source.id, self.url()).map(|s| s.categories.clone()).unwrap_or_default();
@@ -399,22 +560,7 @@ impl MangaView {
                 }))
         });
         let empty = self.store.read(cx).categories().is_empty();
-        let scroll = self.cat_scroll.clone();
-        let thumb: Hsla = rgb(FAINT).into();
-        let bar = canvas(|_, _, _| (), move |_, _, window, _| {
-            let (view, max) = (scroll.bounds(), scroll.max_offset().y);
-            if max <= px(0.) {
-                return;
-            }
-            let track = view.size.height - u(12.);
-            let len = (track * (view.size.height / (view.size.height + max))).max(u(24.));
-            let top = view.top() + u(6.) + (track - len) * (-scroll.offset().y / max).clamp(0., 1.);
-            let mut quad = fill(Bounds::new(point(view.right() - u(4.), top), size(u(3.), len)), thumb.opacity(0.6));
-            quad.corner_radii = Corners::all(u(1.5));
-            window.paint_quad(quad);
-        })
-        .absolute()
-        .size_full();
+        let bar = scrollbar(self.cat_scroll.clone());
         let panel = div()
             .id("categories-menu")
             .track_focus(&self.cat_focus)
@@ -448,13 +594,83 @@ impl MangaView {
             .into_any_element()
     }
 
-    /// Unread chapters that aren't on disk or in the queue, oldest first so they finish in reading order.
-    fn unread_not_downloaded(&self, cx: &App) -> Vec<usize> {
+    /// Chapters that aren't on disk or in the queue, oldest first so they finish in reading order
+    fn not_downloaded(&self, unread_only: bool, cx: &App) -> Vec<usize> {
         let states = &crate::downloads::get(cx).read(cx).states;
         (0..self.visible.len())
             .rev()
-            .filter(|&i| !self.read.get(i).copied().unwrap_or(false) && !self.is_downloaded(i) && !states.contains_key(&self.url_of(i)))
+            .filter(|&i| !(unread_only && self.read.get(i).copied().unwrap_or(false)) && !self.is_downloaded(i) && !states.contains_key(self.visible[i]["url"].as_str().unwrap_or_default()))
             .collect()
+    }
+
+    fn download_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let button = div()
+            .id("download-chapters")
+            .size(u(40.))
+            .rounded(u(20.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(SURFACE)))
+            .child(gpui::svg().path("icons/download.svg").size(u(15.)).text_color(rgb(crate::TEXT)))
+            .tooltip(|_, cx| cx.new(|_| crate::Tip("Download".into())).into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                let just_closed = this.dl_closed.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300));
+                this.dl_menu = !this.dl_menu && !just_closed;
+                cx.notify();
+            }));
+        let panel = self.dl_menu.then(|| {
+            let choices: Vec<AnyElement> = [("download-unread", "Download unread", true), ("download-all", "Download all", false)]
+                .into_iter()
+                .filter_map(|(id, label, unread_only)| {
+                    let count = self.not_downloaded(unread_only, cx).len();
+                    (count > 0).then(|| {
+                        div()
+                            .id(id)
+                            .px(u(12.))
+                            .py(u(7.))
+                            .flex()
+                            .justify_between()
+                            .gap(u(12.))
+                            .rounded(u(6.))
+                            .text_size(u(13.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(crate::HOVER)))
+                            .child(label)
+                            .child(mono(div()).text_color(rgb(FAINT)).child(count.to_string()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dl_menu = false;
+                                let rows = this.not_downloaded(unread_only, cx);
+                                this.download(rows, cx)
+                            }))
+                            .into_any_element()
+                    })
+                })
+                .collect();
+            let nothing = choices.is_empty();
+            let panel = div()
+                .id("download-choices")
+                .occlude()
+                .w(u(220.))
+                .p(u(5.))
+                .rounded(u(10.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(SURFACE))
+                .shadow_lg()
+                .children(choices)
+                .when(nothing, |d| d.child(div().px(u(12.)).py(u(7.)).text_size(u(13.)).text_color(rgb(MUTED)).child("Nothing left to download")))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.dl_menu = false;
+                    this.dl_closed = Some(std::time::Instant::now());
+                    cx.notify();
+                }));
+            below_button(panel, 1)
+        });
+        div().flex_none().relative().child(button).children(panel).into_any_element()
     }
 
     fn download_badge(&self, i: usize, cx: &App) -> Option<AnyElement> {
@@ -531,6 +747,12 @@ impl MangaView {
     }
 
     fn read(&mut self, index: usize, page: usize, cx: &mut Context<Self>) {
+        let page = if page > 0 {
+            page
+        } else {
+            let url = self.visible.get(index).and_then(|c| c["url"].as_str()).unwrap_or_default();
+            self.store.read(cx).get(&self.source.id, self.url()).map_or(0, |s| s.resume_page(url))
+        };
         cx.emit(MangaEvent::Read { chapters: self.visible.clone(), index, page });
     }
 
@@ -573,6 +795,7 @@ impl MangaView {
                 let date = ch["dateUpload"].as_i64().filter(|ms| *ms > 0).map(ymd).unwrap_or_default();
                 let group = ch["scanlator"].as_str().unwrap_or("").to_string();
                 let read = self.read.get(i).copied().unwrap_or(false);
+                let partial = self.partial.get(i).copied().flatten().filter(|p| !read && p.partial());
                 let bookmarked = ch["url"].as_str().is_some_and(|u| self.bookmarks.contains(u));
                 let open = self.row_menu.is_some_and(|(m, _)| m == i);
                 div()
@@ -605,7 +828,21 @@ impl MangaView {
                                             .when(bookmarked, |d| d.child(gpui::svg().path("icons/bookmark.svg").flex_none().size(u(12.)).text_color(rgb(crate::ACCENT))))
                                             .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(rgb(if read { FAINT } else { crate::TEXT })).child(name)),
                                     )
-                                    .when(!group.is_empty(), |d| d.child(div().truncate().text_size(u(12.)).text_color(rgb(FAINT)).child(group))),
+                                    .when(!group.is_empty(), |d| d.child(div().truncate().text_size(u(12.)).text_color(rgb(FAINT)).child(group)))
+                                    .when_some(partial, |d, p| {
+                                        let pct = ((p.fraction() * 100.).round() as usize).clamp(1, 99);
+                                        d.child(
+                                            mono(div())
+                                                .mt(u(2.))
+                                                .text_size(u(11.))
+                                                .text_color(rgb(FAINT))
+                                                .flex()
+                                                .items_center()
+                                                .gap(u(4.))
+                                                .child(format!("Page {} of {} ·", p.page + 1, p.pages))
+                                                .child(div().text_color(rgb(ACCENT_TEXT)).child(format!("{pct}%"))),
+                                        )
+                                    }),
                             )
                             .children(self.download_badge(i, cx))
                             .child(mono(div()).flex_none().w(u(DATE_W)).text_color(rgb(if read { FAINT } else { MUTED })).child(date))
@@ -650,13 +887,13 @@ impl MangaView {
     }
 
     fn bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let groups = scanlator_counts(&self.chapters);
         let note = if self.visible.len() == self.chapters.len() {
             format!("{}", self.chapters.len())
         } else {
             format!("{} of {}", self.visible.len(), self.chapters.len())
         };
-        let picker = (groups.len() > 1).then(|| self.scanlator_menu(groups, cx));
+        let picker = (self.groups.len() > 1).then(|| self.scanlator_menu(&self.groups.clone(), cx));
+        let download = (self.source.installed && !self.local && !self.visible.is_empty()).then(|| self.download_menu(cx));
         let oldest_first = self.store.read(cx).prefs().chapters_oldest_first;
         let sort = div()
             .id("sort-chapters")
@@ -684,13 +921,13 @@ impl MangaView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().w_full().flex().items_end().gap_4().child(div().flex_1().min_w_0().child(heading("Chapters", note))).child(sort).children(picker))
-                    .child(self.search.clone()),
+                    .child(div().w_full().flex().items_end().gap_4().child(div().flex_1().min_w_0().child(heading("Chapters", note))).child(div().flex().items_end().gap(u(8.)).children(download).child(sort)))
+                    .child(div().w_full().flex().items_center().gap(u(8.)).child(div().flex_1().min_w_0().child(self.search.clone())).children(picker)),
             )
             .into_any_element()
     }
 
-    fn scanlator_menu(&mut self, groups: Vec<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    fn scanlator_menu(&mut self, groups: &[(String, usize)], cx: &mut Context<Self>) -> AnyElement {
         let shown: Vec<&String> = groups.iter().map(|(g, _)| g).filter(|g| !self.hidden.contains(g)).collect();
         let label = match shown.len() {
             n if n == groups.len() => "All scanlators".to_string(),
@@ -758,7 +995,6 @@ impl MangaView {
         }
         let panel = div()
             .id("scanlator-list")
-            .mt(u(6.))
             .w(u(280.))
             .max_h(u(360.))
             .overflow_y_scroll()
@@ -775,26 +1011,26 @@ impl MangaView {
                 this.menu_closed = Some(std::time::Instant::now());
                 cx.notify();
             }));
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .child(button)
-            .when(self.menu, |d| d.child(gpui::deferred(gpui::anchored().snap_to_window_with_margin(u(8.)).child(panel))))
-            .into_any_element()
+        div().flex_none().relative().child(button).when(self.menu, |d| d.child(below_button(panel, 0))).into_any_element()
     }
 
     fn hero(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let url = self.manga["thumbnailUrl"].as_str().map(str::to_string);
         let fetch = self.source.installed.then(|| Fetch::Cover(self.source.clone()));
         let cover = self.covers.get(&self.cache, fetch, url.as_deref(), |m: &mut MangaView| &mut m.covers, cx);
-        let saved = self.store.read(cx).get(&self.source.id, self.url()).cloned();
-        let in_library = saved.as_ref().is_some_and(|s| s.in_library);
+        let (has_saved, in_library, tracked, resume) = {
+            let store = self.store.read(cx);
+            match store.get(&self.source.id, self.url()) {
+                Some(s) => {
+                    let resume = s.progress.as_ref().and_then(|p| {
+                        Some((self.visible.iter().position(|c| c["url"] == p.chapter_url.as_str())?, p.page, p.chapter_name.clone()))
+                    });
+                    (true, s.in_library, !s.tracks.is_empty(), resume)
+                }
+                None => (false, false, false, None),
+            }
+        };
         let installed = self.source.installed || self.local;
-        let resume = saved.as_ref().and_then(|s| {
-            let p = s.progress.as_ref()?;
-            Some((self.visible.iter().position(|c| c["url"] == p.chapter_url.as_str())?, p.page, p.chapter_name.clone()))
-        });
         let status = match self.manga["status"].as_i64() {
             Some(1) => "ongoing",
             Some(2) => "completed",
@@ -804,6 +1040,7 @@ impl MangaView {
             Some(6) => "on hiatus",
             _ => "",
         };
+        let updating = self.updating;
         let kicker = [self.source.name.as_str(), status, &self.status].iter().filter(|s| !s.is_empty()).map(|s| s.to_uppercase()).collect::<Vec<_>>().join(" · ");
         let people: SharedString = [self.text("author"), self.text("artist")]
             .into_iter()
@@ -821,11 +1058,14 @@ impl MangaView {
             .text("genre")
             .map(|g| g.split(',').map(|t| t.trim().to_string().into()).filter(|t: &SharedString| !t.is_empty()).collect())
             .unwrap_or_default();
+        let shown = if self.tags_open { tags.len() } else { tags.len().min(TAGS_SHOWN) };
+        let more = tags.len() - shown;
+        let tags_open = self.tags_open;
         let title = self.text("title").unwrap_or_default();
         let has_chapters = !self.visible.is_empty();
-        let to_download = self.unread_not_downloaded(cx).len();
 
         div()
+            .relative()
             .w_full()
             .flex()
             .flex_col()
@@ -833,12 +1073,48 @@ impl MangaView {
             .px(u(PAD))
             .pt(u(22.))
             .pb(u(28.))
+            .when(updating, |d| {
+                let bar = div().absolute().top_0().h_full().w(relative(0.3)).bg(rgb(ACCENT)).with_animation(
+                    "update-sweep",
+                    Animation::new(std::time::Duration::from_millis(1100)).repeat(),
+                    |d, t| d.left(relative(t * 1.3 - 0.3)),
+                );
+                d.child(div().absolute().top_0().left_0().w_full().h(u(2.)).overflow_hidden().child(bar))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(mono(div()).flex_1().min_w_0().truncate().text_size(u(11.)).text_color(rgb(ACCENT_TEXT)).child(kicker))
+                    .when(self.source.installed && !self.local, |d| {
+                        let icon = gpui::svg().path("icons/refresh.svg").size(u(15.)).text_color(rgb(MUTED)).group_hover("refresh", |s| s.text_color(rgb(TEXT)));
+                        let icon = if updating {
+                            icon.with_animation("refresh-spin", Animation::new(std::time::Duration::from_millis(900)).repeat(), |s, t| {
+                                s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::TAU * t)))
+                            })
+                            .into_any_element()
+                        } else {
+                            icon.into_any_element()
+                        };
+                        d.child(
+                            div()
+                                .id("refresh")
+                                .group("refresh")
+                                .flex_none()
+                                .size(u(30.))
+                                .rounded(u(15.))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!updating, |d| d.cursor_pointer().hover(|s| s.bg(rgb(SURFACE))))
+                                .child(icon)
+                                .tooltip(move |_, cx| cx.new(|_| crate::Tip(if updating { "Refreshing…" } else { "Refresh" }.into())).into())
+                                .on_click(cx.listener(|this, _, _, cx| this.update(cx))),
+                        )
+                    })
                     .child(
                         div()
                             .id("close")
@@ -890,9 +1166,36 @@ impl MangaView {
                             )
                             .when(!people.is_empty(), |d| d.child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(people)))
                             .when(!tags.is_empty(), |d| {
-                                d.child(div().flex().flex_wrap().gap(u(6.)).mt_1().children(tags.into_iter().map(|t| {
-                                    div().px(u(9.)).py(u(2.)).rounded(u(11.)).border_1().border_color(rgb(LINE)).text_size(u(12.)).text_color(rgb(BODY)).child(t)
-                                })))
+                                let toggle = (more > 0 || tags_open).then(|| {
+                                    let label = if tags_open { "Show less".to_string() } else { format!("+{more} more") };
+                                    div()
+                                        .id("tags-toggle")
+                                        .px(u(9.))
+                                        .py(u(2.))
+                                        .rounded(u(11.))
+                                        .border_1()
+                                        .border_color(rgb(LINE))
+                                        .text_size(u(12.))
+                                        .text_color(rgb(MUTED))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(HOVER)))
+                                        .child(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tags_open = !this.tags_open;
+                                            cx.notify();
+                                        }))
+                                });
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(u(6.))
+                                        .mt_1()
+                                        .children(tags.into_iter().take(shown).map(|t| {
+                                            div().px(u(9.)).py(u(2.)).rounded(u(11.)).border_1().border_color(rgb(LINE)).text_size(u(12.)).text_color(rgb(BODY)).child(t)
+                                        }))
+                                        .children(toggle),
+                                )
                             }),
                     ),
             )
@@ -912,13 +1215,7 @@ impl MangaView {
                                 }))),
                                 None => d,
                             }))
-                            .when(installed && has_chapters, |d| d.child(pill("newest", "Newest chapter", false).on_click(cx.listener(|this, _, _, cx| this.read(0, 0, cx)))))
-                            .when(installed && to_download > 0, |d| {
-                                d.child(pill("download-unread", format!("Download {to_download} unread"), false).on_click(cx.listener(|this, _, _, cx| {
-                                    let rows = this.unread_not_downloaded(cx);
-                                    this.download(rows, cx)
-                                })))
-                            })
+                            .when(installed && has_chapters, |d| d.child(pill("newest", "Latest chapter", false).on_click(cx.listener(|this, _, _, cx| this.read(0, 0, cx)))))
                             .child(
                                 pill("library", if in_library { "In library" } else { "+ Add to library" }, false)
                                     .when(in_library, |d| d.gap_2().child(crate::check(16., TEXT)).flex_row_reverse())
@@ -926,20 +1223,153 @@ impl MangaView {
                             )
                             .when(in_library, |d| d.child(self.categories_button(cx)))
                             .when(in_library, |d| {
-                                let tracked = saved.as_ref().is_some_and(|s| !s.tracks.is_empty());
                                 d.child(
                                     pill("tracking", if tracked { "Tracked" } else { "Tracking" }, false)
                                         .when(tracked, |d| d.gap_2().child(crate::check(16., TEXT)).flex_row_reverse())
                                         .on_click(cx.listener(|this, _, _, cx| this.open_tracking(cx))),
                                 )
                             })
-                            .when(installed && saved.is_some(), |d| d.child(pill("migrate", "Migrate", false).on_click(cx.listener(|_, _, _, cx| cx.emit(MangaEvent::Migrate))))),
+                            .when(installed && has_saved, |d| d.child(pill("migrate", "Migrate", false).on_click(cx.listener(|_, _, _, cx| cx.emit(MangaEvent::Migrate))))),
             )
-            .when_some(self.text("description"), |d, t| {
-                d.child(div().text_size(u(14.)).line_height(relative(1.55)).text_color(rgb(BODY)).child(crate::rich::render(&t)))
+            .child(self.tracker_links(cx))
+            .when(!self.desc_blocks.is_empty(), |d| {
+                // Judged by length, since the real height isn't known until it's drawn
+                let long = self.manga["description"].as_str().is_some_and(|t| t.chars().count() > DESC_FOLD_CHARS || t.lines().count() > 4);
+                let (open, moves, full) = (self.desc_open, self.desc_moves, self.desc_full.get());
+                let text = div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .text_size(u(14.))
+                    .line_height(relative(1.55))
+                    .text_color(rgb(BODY))
+                    .child(crate::rich::render_blocks(&self.desc_blocks))
+                    .child(measure(self.desc_full.clone()));
+                if !long {
+                    return d.child(text);
+                }
+                let fold = DESC_FOLD_H.min(if full > 0. { full } else { DESC_FOLD_H });
+                let fade = || {
+                    div().absolute().bottom_0().left_0().right_0().h(u(48.)).bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgba(crate::PANEL_BG << 8), 0.),
+                        gpui::linear_color_stop(rgb(crate::PANEL_BG), 1.),
+                    ))
+                };
+                let ease = || Animation::new(std::time::Duration::from_millis(260)).with_easing(gpui::ease_out_quint());
+                // Moves only once the full height is known, which it is by the first click
+                let moving = moves > 0 && full > fold;
+                let (from, to) = if open { (fold, full) } else { (full, fold) };
+                let body = div().relative().w_full().overflow_hidden().child(text);
+                let body = match (moving, open) {
+                    (true, _) => body
+                        .child(fade().with_animation(("desc-fade", moves), ease(), move |d, t| d.opacity(if open { 1. - t } else { t })))
+                        .with_animation(("desc-fold", moves), ease(), move |d, t| d.h(u(from + (to - from) * t)))
+                        .into_any_element(),
+                    (false, true) => body.into_any_element(),
+                    (false, false) => body.h(u(fold)).child(fade()).into_any_element(),
+                };
+                let arrow = gpui::svg().path("icons/chevron.svg").flex_none().size(u(14.)).text_color(rgb(FAINT));
+                let arrow = if moving {
+                    arrow
+                        .with_animation(("desc-arrow", moves), ease(), move |s, t| {
+                            let turn = if open { t } else { 1. - t };
+                            s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI * turn)))
+                        })
+                        .into_any_element()
+                } else if open {
+                    arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))).into_any_element()
+                } else {
+                    arrow.into_any_element()
+                };
+                let toggle = div()
+                    .id("desc-more")
+                    .pt(u(4.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .child(div().text_size(u(12.)).child(if open { "Show less" } else { "Show more" }))
+                    .child(arrow)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.desc_open = !this.desc_open;
+                        this.desc_moves += 1;
+                        cx.notify();
+                    }));
+                d.child(div().flex().flex_col().items_center().child(div().w_full().child(body)).child(toggle))
             })
             .into_any_element()
     }
+}
+
+/// A thin thumb along the right of a scrolling menu, drawn only when there is more to see
+pub(crate) fn scrollbar(scroll: ScrollHandle) -> impl IntoElement {
+    let thumb: Hsla = rgb(FAINT).into();
+    canvas(|_, _, _| (), move |_, _, window, _| {
+        let (view, max) = (scroll.bounds(), scroll.max_offset().y);
+        if max <= px(0.) {
+            return;
+        }
+        let track = view.size.height - u(12.);
+        let len = (track * (view.size.height / (view.size.height + max))).max(u(24.));
+        let top = view.top() + u(6.) + (track - len) * (-scroll.offset().y / max).clamp(0., 1.);
+        let mut quad = fill(Bounds::new(point(view.right() - u(4.), top), size(u(3.), len)), thumb.opacity(0.6));
+        quad.corner_radii = Corners::all(u(1.5));
+        window.paint_quad(quad);
+    })
+    .absolute()
+    .size_full()
+}
+
+/// Hangs a menu under a 40px header button, lined up with its right edge and kept inside the window
+fn below_button(menu: impl IntoElement, priority: usize) -> impl IntoElement {
+    let menu = gpui::anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(u(8.)).child(menu);
+    div().absolute().top(u(46.)).right_0().child(gpui::deferred(menu).with_priority(priority))
+}
+
+const FILL: std::time::Duration = std::time::Duration::from_millis(550);
+
+/// One icon's colour on its way up or back down
+#[derive(Clone, Copy)]
+struct Fill {
+    over: bool,
+    /// Counts hover changes, so each one starts its own animation
+    moves: usize,
+    from: f32,
+    since: std::time::Instant,
+}
+
+impl Fill {
+    fn target(self) -> f32 {
+        if self.over { 1. } else { 0. }
+    }
+
+    /// Where the fill is, so turning back midway carries on from there
+    fn now(self) -> f32 {
+        let t = (self.since.elapsed().as_secs_f32() / FILL.as_secs_f32()).min(1.);
+        self.from + (self.target() - self.from) * gpui::ease_in_out(t)
+    }
+}
+
+/// The colour logo seeping in from all four edges, `fill` of the way to the middle, with a faint wet edge ahead
+fn ink(logo: &'static str, fill: f32) -> impl IntoElement {
+    const SIZE: f32 = 28.;
+    let frame = |depth: f32, strength: f32| {
+        let side = SIZE - 2. * depth;
+        [(0., 0., SIZE, depth), (0., SIZE - depth, SIZE, depth), (0., depth, depth, side), (SIZE - depth, depth, depth, side)].map(|(x, y, w, h)| {
+            // Each strip is a window onto the whole logo, so the strips line up
+            div().absolute().left(u(x)).top(u(y)).w(u(w)).h(u(h.max(0.))).overflow_hidden().opacity(strength).child(img(logo).absolute().left(u(-x)).top(u(-y)).size(u(SIZE)).rounded(u(8.)))
+        })
+    };
+    let depth = fill * SIZE / 2.;
+    let wet = (depth + 3. * (fill * 4.).min(1.)).min(SIZE / 2.);
+    div().size_full().relative().when(fill > 0., |d| d.children(frame(wet, 0.35)).children(frame(depth, 1.)))
+}
+
+fn measure(into: std::rc::Rc<std::cell::Cell<f32>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| into.set(f32::from(bounds.size.height) / crate::zoom()), |_, _, _, _| {}).absolute().size_full()
 }
 
 fn mono(d: gpui::Div) -> gpui::Div {
@@ -960,6 +1390,10 @@ impl Render for MangaView {
             self.visible = Arc::new(visible);
             let saved = self.store.read(cx).get(&self.source.id, self.url());
             self.read = saved.map_or_else(|| vec![false; self.visible.len()], |s| s.read_flags(&self.visible));
+            self.partial = saved.map_or_else(
+                || vec![None; self.visible.len()],
+                |s| self.visible.iter().map(|c| s.chapter_progress.get(c["url"].as_str().unwrap_or_default()).copied()).collect(),
+            );
             self.bookmarks = saved.map(|s| s.bookmarks.clone()).unwrap_or_default();
             self.rows = (0..self.visible.len())
                 .filter(|&i| self.query.is_empty() || self.visible[i]["name"].as_str().unwrap_or("").to_lowercase().contains(&self.query))

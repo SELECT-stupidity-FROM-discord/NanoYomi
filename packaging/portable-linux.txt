@@ -1,0 +1,19 @@
+Nano portable for Linux
+
+RUNNING
+Run ./nano-reader from this folder.
+
+WHAT THE COMPUTER NEEDS
+Java is included, but these system libraries are not: WebKitGTK 4.1, GTK 3, xkbcommon-x11, Wayland, X11-xcb, Fontconfig and ALSA.
+The system must also be as new as Ubuntu 24.04. If that doesn't suit a computer, use the Flatpak instead.
+
+The drive must allow running programs. If copying lost that permission, run this in the folder:
+chmod +x nano-reader host/bin/yomi-host host/jre/bin/java host/jre/lib/jspawnhelper
+
+YOUR DATA
+Your library, settings, extensions and downloads are kept in the data folder here.
+To update, move your data folder into the new copy.
+
+LIMITS
+- This download only runs on Linux with the same processor type (x64 or ARM64). Windows and macOS need their own.
+- The data folder holds your sync key and tracker sign-ins without encryption, so look after the drive.

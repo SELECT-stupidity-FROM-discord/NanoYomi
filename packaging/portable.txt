@@ -1,0 +1,3 @@
+This is a portable copy of Nano. Your library, settings, extensions and downloads are kept in a folder called data beside the app, so the whole folder can be moved to another drive or computer.
+
+The data folder holds your sync key and tracker sign-ins, so look after the drive.

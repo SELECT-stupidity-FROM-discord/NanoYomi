@@ -5,9 +5,11 @@ use gpui::{
     Animation, AnimationExt, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MOVE: Duration = Duration::from_millis(200);
 
 pub struct Segmented {
     labels: Vec<SharedString>,
@@ -18,11 +20,13 @@ pub struct Segmented {
     from: Option<(f32, f32)>,
     /// Bumped on every change so the slide starts over.
     moves: usize,
+    /// When the latest slide was first drawn.
+    began: Cell<Option<Instant>>,
 }
 
 impl Segmented {
     pub fn new(labels: &[&str], selected: usize) -> Self {
-        Segmented { labels: labels.iter().map(|l| SharedString::from(l.to_string())).collect(), selected, spots: Default::default(), from: None, moves: 0 }
+        Segmented { labels: labels.iter().map(|l| SharedString::from(l.to_string())).collect(), selected, spots: Default::default(), from: None, moves: 0, began: Cell::new(None) }
     }
 
     /// For owners whose options or choice can change from elsewhere.
@@ -40,6 +44,7 @@ impl Segmented {
             self.from = self.spots.borrow().get(self.selected).copied();
             self.selected = i;
             self.moves += 1;
+            self.began.set(None);
         }
     }
 
@@ -48,19 +53,23 @@ impl Segmented {
         let on_pick = Rc::new(on_pick);
         let spots = self.spots.borrow().clone();
         let measured = spots.len() == self.labels.len();
+        let began = self.began.get().unwrap_or_else(Instant::now);
+        self.began.set(Some(began));
+        // Scrolling back into view restarts animations, so a finished slide has no starting point.
+        let origin = self.from.filter(|_| began.elapsed() < MOVE);
         let indicator = measured.then(|| {
             let to = spots[self.selected.min(spots.len() - 1)];
-            let from = self.from.unwrap_or(to);
+            let from = origin.unwrap_or(to);
             div().absolute().top_0().bottom_0().rounded(u(16.)).bg(rgb(TEXT)).with_animation(
                 SharedString::from(format!("{id}-slide-{}", self.moves)),
-                Animation::new(Duration::from_millis(200)).with_easing(gpui::ease_out_quint()),
+                Animation::new(MOVE).with_easing(gpui::ease_out_quint()),
                 move |d, t| d.left(px(from.0 + (to.0 - from.0) * t)).w(px(from.1 + (to.1 - from.1) * t)),
             )
         });
         // Where the highlight is at time t, for colouring the labels it passes under.
         let slide = measured.then(|| {
             let to = spots[self.selected.min(spots.len() - 1)];
-            let from = self.from.unwrap_or(to);
+            let from = origin.unwrap_or(to);
             move |t: f32| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
         });
         let items = self.labels.iter().enumerate().map(|(i, label)| {
@@ -84,7 +93,7 @@ impl Segmented {
                 .when(!on, |d| d.on_click(move |_, window, cx| on_pick(&i, window, cx)));
             match (slide, spots.get(i).copied()) {
                 (Some(slide), Some((x, w))) => item
-                    .with_animation(SharedString::from(format!("{id}-label-{i}-{}", self.moves)), Animation::new(Duration::from_millis(200)).with_easing(gpui::ease_out_quint()), move |d, t| {
+                    .with_animation(SharedString::from(format!("{id}-label-{i}-{}", self.moves)), Animation::new(MOVE).with_easing(gpui::ease_out_quint()), move |d, t| {
                         let (left, width) = slide(t);
                         let middle = x + w / 2.;
                         if middle > left && middle < left + width { d.text_color(rgb(BG)) } else { d.text_color(rgb(if on { TEXT } else { MUTED })) }
@@ -110,7 +119,8 @@ impl Segmented {
                     // Redraw only when something moved, or this would loop.
                     if *store.borrow() != now {
                         *store.borrow_mut() = now;
-                        window.refresh();
+                        // Refresh does nothing while the window is drawing, so ask on the next frame.
+                        window.on_next_frame(|window, _| window.refresh());
                     }
                 }),
         )

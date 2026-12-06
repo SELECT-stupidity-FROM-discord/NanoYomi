@@ -1,7 +1,12 @@
+// No terminal beside the window in Windows release builds
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod browse;
 mod catalog;
 mod challenge;
+mod cache_db;
 mod covers;
+mod dial;
 mod downloads;
 mod ext_settings;
 mod extensions;
@@ -15,9 +20,11 @@ mod input;
 mod library;
 mod ln;
 mod manga;
+mod menu;
 mod migrate;
 mod page_cache;
 mod palette;
+mod portable;
 mod reader;
 mod registry;
 mod rich;
@@ -50,15 +57,18 @@ use images::ImageCache;
 use manga::{MangaEvent, MangaView};
 use reader::{Reader, ReaderEvent};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// mimalloc hands freed decode buffers back to macOS. The system allocator sat on 341 MB.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub const BG: u32 = 0x0D0C0B;
+/// The side panel a series opens in.
+pub const PANEL_BG: u32 = 0x11100E;
 pub const SURFACE: u32 = 0x1A1816;
 pub const HOVER: u32 = 0x24211D;
 pub const BORDER: u32 = 0x24211D;
@@ -110,7 +120,19 @@ pub const SLIDE: std::time::Duration = std::time::Duration::from_millis(240);
 
 struct Assets;
 
-const ICONS: [(&str, &[u8]); 11] = [
+const ICONS: [(&str, &[u8]); 23] = [
+    ("icons/tracker-anilist-color.svg", include_bytes!("../assets/icons/tracker-anilist-color.svg")),
+    ("icons/tracker-kitsu-color.svg", include_bytes!("../assets/icons/tracker-kitsu-color.svg")),
+    ("icons/tracker-mangabaka-color.png", include_bytes!("../assets/icons/tracker-mangabaka-color.png")),
+    ("icons/tracker-mangaupdates-color.svg", include_bytes!("../assets/icons/tracker-mangaupdates-color.svg")),
+    ("icons/tracker-myanimelist-color.svg", include_bytes!("../assets/icons/tracker-myanimelist-color.svg")),
+    ("icons/tracker-anilist.svg", include_bytes!("../assets/icons/tracker-anilist.svg")),
+    ("icons/tracker-kitsu.svg", include_bytes!("../assets/icons/tracker-kitsu.svg")),
+    ("icons/tracker-mangabaka.png", include_bytes!("../assets/icons/tracker-mangabaka.png")),
+    ("icons/tracker-mangaupdates.svg", include_bytes!("../assets/icons/tracker-mangaupdates.svg")),
+    ("icons/tracker-myanimelist.svg", include_bytes!("../assets/icons/tracker-myanimelist.svg")),
+    ("icons/pin.svg", include_bytes!("../assets/icons/pin.svg")),
+    ("icons/refresh.svg", include_bytes!("../assets/icons/refresh.svg")),
     ("icons/search.svg", include_bytes!("../assets/icons/search.svg")),
     ("icons/chevron.svg", include_bytes!("../assets/icons/chevron.svg")),
     ("icons/bookmark.svg", include_bytes!("../assets/icons/bookmark.svg")),
@@ -220,7 +242,8 @@ pub(crate) fn remove_history_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .when(overlay, |d| d.absolute().top(u(6.)).right(u(6.)))
+        // Over a cover it needs its own backing to show on bright art
+        .when(overlay, |d| d.absolute().top(u(6.)).right(u(6.)).size(u(26.)).rounded(u(13.)).bg(gpui::rgba((BG << 8) | 0xC8)).hover(|s| s.bg(rgb(BG))))
         .invisible()
         .group_hover(group, |s| s.visible())
         .tooltip(|_, cx| cx.new(|_| Tip("Remove from history".into())).into())
@@ -229,7 +252,7 @@ pub(crate) fn remove_history_button(
                 .path("icons/win-close.svg")
                 .flex_none()
                 .size(u(12.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(if overlay { TEXT } else { MUTED }))
                 .group_hover("rm-btn", |s| s.size(u(15.)).text_color(rgb(TEXT))),
         )
 }
@@ -337,7 +360,77 @@ fn readable(e: &str) -> String {
     }
 }
 
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
+struct UpdateKey {
+    source: String,
+    url: String,
+    needs_details: bool,
+    needs_chapters: bool,
+    has_chapters: bool,
+}
+
+fn update_key(op: &str, params: &Value) -> Option<UpdateKey> {
+    if op != "update" {
+        return None;
+    }
+    Some(UpdateKey {
+        source: params["source"].as_str()?.to_string(),
+        url: params["manga"]["url"].as_str()?.to_string(),
+        needs_details: params["needsDetails"].as_bool().unwrap_or(true),
+        needs_chapters: params["needsChapters"].as_bool().unwrap_or(true),
+        has_chapters: params["chapters"].as_array().is_some_and(|a| !a.is_empty()),
+    })
+}
+
+type UpdateWaiters = HashMap<UpdateKey, Vec<futures::channel::oneshot::Sender<Result<Value, String>>>>;
+
+static INFLIGHT_UPDATES: LazyLock<Mutex<UpdateWaiters>> = LazyLock::new(Mutex::default);
+
+struct UpdateGuard(Option<UpdateKey>);
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            INFLIGHT_UPDATES.lock().unwrap().remove(&key);
+        }
+    }
+}
+
 async fn call_raw(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: Value) -> Result<Value, String> {
+    let Some(key) = update_key(op, &params) else {
+        return call_raw_inner(host, cx, op, params).await;
+    };
+    loop {
+        let rx = {
+            let mut map = INFLIGHT_UPDATES.lock().unwrap();
+            if let Some(waiters) = map.get_mut(&key) {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                map.insert(key.clone(), Vec::new());
+                None
+            }
+        };
+        if let Some(rx) = rx {
+            if let Ok(res) = rx.await {
+                return res;
+            }
+            continue;
+        }
+        let mut guard = UpdateGuard(Some(key.clone()));
+        let res = call_raw_inner(host, cx, op, params).await;
+        guard.0 = None;
+        if let Some(waiters) = INFLIGHT_UPDATES.lock().unwrap().remove(&key) {
+            for tx in waiters {
+                let _ = tx.send(res.clone());
+            }
+        }
+        return res;
+    }
+}
+
+async fn call_raw_inner(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: Value) -> Result<Value, String> {
     let mut first = host.call(op, params.clone()).await;
     // Opening a series while the Library checks it would ask twice at once, which extensions refuse. Wait instead.
     for _ in 0..60 {
@@ -396,11 +489,36 @@ async fn call_raw(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: Value) 
 /// NANO_DEMO=<n> opens the nth popular series and pages through it (memory check).
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     #[test]
     fn errors_read_like_sentences() {
         assert_eq!(super::readable("eu.kanade.tachiyomi.network.HttpException: HTTP error 503\n\tat x"), "HTTP error 503");
         assert!(super::readable("eu.kanade.tachiyomi.network.HttpException: HTTP error 429").starts_with("The site is limiting"));
         assert_eq!(super::readable("Verification was cancelled"), "Verification was cancelled");
+    }
+
+    #[test]
+    fn update_key_matches_equivalent_requests_only() {
+        let req = |details: Option<bool>, chs: Vec<&str>| {
+            let mut v = json!({
+                "source": "7537715367149829912",
+                "manga": { "url": "/m/1" },
+                "chapters": chs.into_iter().map(|u| json!({ "url": u })).collect::<Vec<_>>(),
+            });
+            if let Some(d) = details {
+                v["needsDetails"] = json!(d);
+            }
+            v
+        };
+        assert!(super::update_key("pages", &req(None, vec![])).is_none());
+        let a = super::update_key("update", &req(None, vec!["/c1"])).unwrap();
+        let b = super::update_key("update", &req(Some(true), vec!["/c1", "/c2"])).unwrap();
+        let c = super::update_key("update", &req(Some(false), vec!["/c1"])).unwrap();
+        let d = super::update_key("update", &req(Some(true), vec![])).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
     }
 }
 
@@ -455,6 +573,7 @@ struct Root {
     manga: Option<(Entity<MangaView>, Subscription)>,
     migrate: Option<(Entity<migrate::Migrate>, Subscription)>,
     reader: Option<(Entity<Reader>, Subscription)>,
+    menu: Entity<menu::SeriesMenu>,
     palette: Option<palette::Palette>,
     /// A site check or sign-in shown over the window.
     check: Option<Entity<challenge::Check>>,
@@ -470,6 +589,9 @@ struct Root {
     data_dir: PathBuf,
     mode_anim: Option<sidebar::ModeAnim>,
     _mode_task: gpui::Task<()>,
+    /// The extension whose sidebar row was right-clicked, and where
+    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    side_moves: sidebar::Reflow,
     /// Extension icons shown in the sidebar.
     icons: covers::Covers,
     focus: gpui::FocusHandle,
@@ -477,9 +599,9 @@ struct Root {
 }
 
 impl Root {
-    fn new(host: Arc<Host>, data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(host: Arc<Host>, data_dir: PathBuf, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cache = cx.new(|_| ImageCache::new(images::BUDGET_BYTES));
-        let store = cx.new(|_| Store::load(data_dir.join("library.json")));
+        let store = cx.new(|_| store);
         sync::run(store.clone(), cx);
         set_zoom(store.read(cx).zoom());
         downloads::apply(&store.read(cx).prefs().download_dir, store.read(cx).prefs().download_format);
@@ -492,10 +614,18 @@ impl Root {
         let library = cx.new(|cx| Library::new(store.clone(), registry.clone(), cache.clone(), cx));
         let browse = cx.new(|cx| Browse::new(registry.clone(), store.clone(), cache.clone(), cx));
         let global = cx.new(|cx| global::GlobalSearch::new(registry.clone(), store.clone(), cache.clone(), cx));
+        let menu = menu::init(store.clone(), cx);
         let subs = vec![
+            cx.subscribe_in(&menu, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
+            cx.subscribe_in(&menu, window, |this, _, ev: &saved::OpenSaved, window, cx| this.open_saved(ev, window, cx)),
+            cx.subscribe_in(&menu, window, |this, _, ev: &Resume, window, cx| this.resume(ev, window, cx)),
             cx.observe(&registry, |this, _, cx| this.sync_nsfw(cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
+            cx.subscribe_in(&global, window, |this, _, ev: &global::SeeAll, window, cx| {
+                this.show(Tab::Browse, window, cx);
+                this.browse.update(cx, |b, cx| b.search_for(&ev.source_id, ev.query.clone(), cx));
+            }),
             cx.subscribe_in(&library, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&library, window, |this, _, ev: &Resume, window, cx| this.resume(ev, window, cx)),
             cx.subscribe_in(&library, window, |this, _, _: &GoBrowse, window, cx| this.show(Tab::Browse, window, cx)),
@@ -534,7 +664,7 @@ impl Root {
             let (store, registry, cache) = (store.clone(), registry.clone(), cache.clone());
             cx.new(|cx| History::new(store, registry, cache, cx))
         });
-        let mut root = Root { cache, store, registry, tab, library, browse, global, catalog, history, saved: None, settings, manga: None, migrate: None, reader: None, palette: None, check: None, check_sub: None, banner, closing: None, panel_moves: 0, sidebar_moves: 0, ln: None, data_dir, mode_anim: None, _mode_task: gpui::Task::ready(()), icons: Default::default(), focus, _subs: subs };
+        let mut root = Root { cache, store, registry, tab, library, browse, global, catalog, history, saved: None, settings, manga: None, migrate: None, reader: None, menu, palette: None, check: None, check_sub: None, banner, closing: None, panel_moves: 0, sidebar_moves: 0, ln: None, data_dir, mode_anim: None, _mode_task: gpui::Task::ready(()), pin_menu: None, side_moves: Default::default(), icons: Default::default(), focus, _subs: subs };
         if root.store.read(cx).prefs().ln {
             root.make_ln(window, cx);
         }
@@ -590,6 +720,7 @@ impl Root {
 
     fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.menu.update(cx, |m, cx| m.close(cx));
         self.library.update(cx, |l, cx| {
             l.updates_page = tab == Tab::Updates;
             cx.notify();
@@ -780,7 +911,7 @@ impl Root {
                 .overflow_hidden()
                 .border_l_1()
                 .border_color(rgb(RULE))
-                .bg(rgb(0x11100E))
+                .bg(rgb(PANEL_BG))
                 // A fixed width pinned to the right, so it slides in whole instead of rewrapping.
                 .child(div().absolute().top_0().bottom_0().right_0().w(u(manga::PANEL)).child(view))
                 .with_animation(("panel", self.panel_moves), Animation::new(SLIDE).with_easing(gpui::ease_out_quint()), move |d, t| {
@@ -805,12 +936,25 @@ impl Root {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_by(1. - zoom(), cx)))
             .child(self.sidebar(cx))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.close_manga(cx);
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                if this.menu.read(cx).is_open() {
+                    cx.stop_propagation();
+                    this.menu.update(cx, |m, cx| m.close(cx));
+                } else if this.pin_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if let Some(manga) = this.manga.as_ref().map(|(m, _)| m.clone()) {
+                    cx.stop_propagation(); // or macOS would leave full screen too
+                    if !manga.update(cx, |m, cx| m.close_overlay(cx)) {
+                        this.close_manga(cx);
+                    }
                 }
             }))
             .child(div().flex_1().min_w_0().h_full().child(screen))
             .children(panel)
+            .child(self.menu.clone())
             .children(self.palette(cx))
             .children(self.check.clone())
             .children(self.check.as_ref().is_none_or(|c| !c.read(cx).is_open()).then(|| self.banner.clone()))
@@ -821,6 +965,9 @@ impl Root {
 fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("NANO_DATA") {
         return dir.into();
+    }
+    if let Some(dir) = portable::data() {
+        return dir;
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let (dir, old) = if cfg!(target_os = "macos") {
@@ -838,10 +985,27 @@ fn data_dir() -> PathBuf {
     dir
 }
 
+#[cfg(target_os = "linux")]
+fn webkit_flags() {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var("GDK_BACKEND").map_or(true, |b| !b.starts_with("x11"));
+    if !wayland {
+        return;
+    }
+    for key in ["WEBKIT_DISABLE_COMPOSITING_MODE", "WEBKIT_DISABLE_DMABUF_RENDERER"] {
+        if std::env::var_os(key).is_none() {
+            unsafe { std::env::set_var(key, "1") };
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    webkit_flags();
+    portable::check();
     let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir).expect("create data dir");
     covers::set_cache_dir(data_dir.join("covers"));
+    cache_db::open(&data_dir.join("cache.db"));
     page_cache::set_dir(data_dir.join("pages"));
     downloads::set_dir(data_dir.join("downloads"));
     // Kagane serves JPEG XL, which `image` only decodes through this hook.
@@ -904,7 +1068,7 @@ fn main() {
                 window_decorations: decorations,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Root::new(host, data_dir, window, cx)),
+            |window, cx| cx.new(|cx| Root::new(host, data_dir, first, window, cx)),
         )
         .expect("open window");
         cx.activate(true);

@@ -38,7 +38,7 @@ pub fn default_dir() -> Option<PathBuf> {
 
 /// Applies the saved settings. An empty folder means the default one.
 pub fn apply(folder: &str, format: Format) {
-    *DIR.write().unwrap() = if folder.is_empty() { default_dir() } else { Some(PathBuf::from(folder)) };
+    *DIR.write().unwrap() = if folder.is_empty() { default_dir() } else { Some(crate::portable::resolve(folder)) };
     CBZ.store(format == Format::Cbz, Ordering::Relaxed);
 }
 
@@ -135,7 +135,8 @@ fn is_image(p: &Path) -> bool {
 }
 
 fn extract_root() -> PathBuf {
-    std::env::temp_dir().join("nano-cbz")
+    // A portable copy leaves no unpacked pages behind on the computer it visits
+    crate::portable::data().map_or_else(std::env::temp_dir, |d| d.join("tmp")).join("nano-cbz")
 }
 
 /// Unpacks an archive's pages to a scratch folder, since pages are read from files. Cleared at launch.
@@ -259,8 +260,12 @@ pub enum State {
 
 /// The download queue. One chapter at a time, one page at a time, so sources aren't hammered.
 pub struct Downloads {
+    /// Held here so the position survives the reader covering this screen
+    scroll: gpui::ScrollHandle,
     pub queue: VecDeque<Job>,
     pub states: HashMap<String, State>,
+    pub completed_gen: u64,
+    pub last_completed: Option<(String, String, String)>,
     running: bool,
     /// Set when the running chapter is cancelled.
     cancelled: HashSet<String>,
@@ -271,7 +276,7 @@ impl Global for Shared {}
 
 pub fn init(cx: &mut App) {
     clear_scratch();
-    let entity = cx.new(|_| Downloads { queue: VecDeque::new(), states: HashMap::new(), running: false, cancelled: HashSet::new() });
+    let entity = cx.new(|_| Downloads { scroll: Default::default(), queue: VecDeque::new(), states: HashMap::new(), completed_gen: 0, last_completed: None, running: false, cancelled: HashSet::new() });
     cx.set_global(Shared(entity));
 }
 
@@ -280,6 +285,9 @@ pub fn get(cx: &App) -> Entity<Downloads> {
 }
 
 impl Downloads {
+    pub fn touches_series(&self, source_id: &str, title: &str) -> bool {
+        self.queue.iter().any(|j| j.source.id == source_id && j.title == title)
+    }
     pub fn enqueue(&mut self, jobs: Vec<Job>, cx: &mut Context<Self>) {
         for job in jobs {
             let url = job.url();
@@ -344,6 +352,8 @@ impl Downloads {
                     Ok(()) => {
                         this.queue.retain(|j| j.url() != url);
                         this.states.remove(&url);
+                        this.completed_gen += 1;
+                        this.last_completed = Some((job.source.id.clone(), job.title.clone(), chapter_name(&job.chapter)));
                     }
                     Err(_) if cancelled => {
                         this.queue.retain(|j| j.url() != url);
@@ -477,6 +487,7 @@ impl gpui::Render for Downloads {
             .id("downloads")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(u(40.))
             .pt(u(32.))
             .pb(u(40.))

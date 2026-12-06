@@ -6,6 +6,7 @@ use crate::registry::Registry;
 use crate::store::Store;
 use crate::{FAINT, MUTED, Source, heading, u};
 use gpui::{
+    UniformListScrollHandle,
     AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, rgb, uniform_list,
 };
@@ -22,6 +23,8 @@ struct Row {
 }
 
 pub struct Saved {
+    /// Held here so the position survives the reader covering this screen
+    grid: UniformListScrollHandle,
     store: Entity<Store>,
     registry: Entity<Registry>,
     cache: Entity<ImageCache>,
@@ -48,7 +51,7 @@ impl Saved {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         let downloads = crate::downloads::get(cx);
         let subs = vec![cx.observe(&downloads, |this, _, cx| this.rescan(cx)), cx.observe(&store, |_, _, cx| cx.notify())];
-        let mut this = Saved { store, registry, cache, covers: Covers::default(), rows: vec![], shown: vec![], scanned: false, cols: 1, card_w: CARD_W, _subs: subs };
+        let mut this = Saved { grid: UniformListScrollHandle::new(), store, registry, cache, covers: Covers::default(), rows: vec![], shown: vec![], scanned: false, cols: 1, card_w: CARD_W, _subs: subs };
         this.rescan(cx);
         this
     }
@@ -85,7 +88,7 @@ impl Saved {
             (_, Some(s)) => s.manga.clone(),
             _ => json!({ "title": title, "url": format!("local:{}/{}", found.source_dir, title) }),
         };
-        let known = found.saved["chapters"].as_array().cloned().unwrap_or_default().into_iter().chain(from_library.map(|s| s.chapters.clone()).unwrap_or_default());
+        let known = found.saved["chapters"].as_array().cloned().unwrap_or_default().into_iter().chain(from_library.map(|s| (*s.chapters).clone()).unwrap_or_default());
         let mut have = std::collections::HashSet::new();
         let mut chapters: Vec<Value> = known
             .filter(|c| {
@@ -109,6 +112,10 @@ impl Saved {
         let w = self.card_w;
         div()
             .id(("saved", i))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                let row = &this.rows[i];
+                crate::menu::show(row.source.clone(), row.manga.clone(), Some(row.chapters.clone()), ev.position, cx);
+            }))
             .w(u(w))
             .flex()
             .flex_col()
@@ -155,6 +162,7 @@ impl Render for Saved {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.grid)
                 .flex_1(),
             )
     }

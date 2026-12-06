@@ -6,11 +6,13 @@ use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
 use crate::registry::Registry;
 use crate::store::Store;
-use crate::{FAINT, MUTED, Source, heading, u};
+use crate::{FAINT, MUTED, Source, TEXT, heading, u};
 use gpui::{
+    ScrollHandle,
     AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, rgb,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder, rgb,
 };
+use std::collections::HashMap;
 use serde_json::{Value, json};
 
 const PAD: f32 = 40.;
@@ -29,13 +31,25 @@ pub struct GlobalSearch {
     pub input: Entity<TextInput>,
     query: String,
     rows: Vec<(Source, Results)>,
+    /// Held here so the position survives the reader covering this screen
+    scroll: ScrollHandle,
+    shelves: Vec<ScrollHandle>,
+    /// The arrow slide running on each row
+    slides: HashMap<usize, Task<()>>,
     covers: Covers,
     /// Bumped per search so late answers from the last one are dropped.
     generation: u64,
     _subs: Vec<Subscription>,
 }
 
+/// Asks for one source's own page with the same search, which loads every result
+pub struct SeeAll {
+    pub source_id: String,
+    pub query: String,
+}
+
 impl EventEmitter<OpenManga> for GlobalSearch {}
+impl EventEmitter<SeeAll> for GlobalSearch {}
 
 impl GlobalSearch {
     pub fn new(registry: Entity<Registry>, store: Entity<Store>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
@@ -44,7 +58,7 @@ impl GlobalSearch {
             let q = input.read(cx).text.trim().to_string();
             this.search(q, cx);
         })];
-        GlobalSearch { registry, store, cache, input, query: String::new(), rows: vec![], covers: Covers::default(), generation: 0, _subs: subs }
+        GlobalSearch { registry, store, cache, input, query: String::new(), rows: vec![], scroll: ScrollHandle::new(), shelves: vec![], slides: Default::default(), covers: Covers::default(), generation: 0, _subs: subs }
     }
 
     pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -61,6 +75,9 @@ impl GlobalSearch {
         let registry = self.registry.read(cx);
         let sources: Vec<Source> = registry.browsable(self.store.read(cx)).iter().filter_map(|s| registry.source(&s.id)).collect();
         self.rows = sources.iter().map(|s| (s.clone(), Results::Loading)).collect();
+        self.scroll = ScrollHandle::new();
+        self.shelves = sources.iter().map(|_| ScrollHandle::new()).collect();
+        self.slides.clear();
         // All at once, so slow sites don't hold up the rest.
         for (i, source) in sources.into_iter().enumerate() {
             let query = query.clone();
@@ -82,6 +99,12 @@ impl GlobalSearch {
         cx.notify();
     }
 
+    fn page(&mut self, i: usize, dir: i32, cx: &mut Context<Self>) {
+        if let Some(slide) = crate::library::page_shelf(self.shelves[i].clone(), dir, cx) {
+            self.slides.insert(i, slide);
+        }
+    }
+
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let source = self.rows[i].0.clone();
         let label = if source.lang.is_empty() || source.lang == "en" { source.name.clone() } else { format!("{} · {}", source.name, source.lang) };
@@ -99,6 +122,7 @@ impl GlobalSearch {
                         let url = manga["thumbnailUrl"].as_str().map(str::to_string);
                         let image = self.covers.get(&self.cache, Some(Fetch::Cover(source.clone())), url.as_deref(), |g: &mut GlobalSearch| &mut g.covers, cx);
                         let source = source.clone();
+                        let (menu_source, menu_manga) = (source.clone(), manga.clone());
                         div()
                             .id(SharedString::from(format!("g-{i}-{j}")))
                             .w(u(CARD))
@@ -107,21 +131,51 @@ impl GlobalSearch {
                             .flex_col()
                             .gap_2()
                             .cursor_pointer()
+                            .on_mouse_down(gpui::MouseButton::Right, move |ev, _, cx| crate::menu::show(menu_source.clone(), menu_manga.clone(), None, ev.position, cx))
                             .child(cover(image, &title, CARD, CARD * CARD_H / CARD_W, 0))
                             .child(div().text_size(u(12.5)).font_weight(FontWeight::MEDIUM).line_clamp(2).child(title))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenManga { source: source.clone(), manga: manga.clone() })))
                             .into_any_element()
                     })
                     .collect();
-                div().id(SharedString::from(format!("g-row-{i}"))).flex().gap(u(14.)).overflow_x_scroll().pb(u(6.)).children(cards).into_any_element()
+                let group = SharedString::from(format!("g-shelf-{i}"));
+                let arrow = |dir: i32| {
+                    let left = dir < 0;
+                    let id = SharedString::from(format!("g-arrow-{i}-{dir}"));
+                    crate::library::shelf_arrow(id, if left { "‹" } else { "›" }, left, group.clone(), cx.listener(move |this, _, _, cx| {
+                        this.page(i, dir, cx);
+                        cx.stop_propagation();
+                    }))
+                    // Centred on the cover, leaving the title below it out
+                    .h(u(CARD * CARD_H / CARD_W))
+                };
+                let (back, on) = (arrow(-1), arrow(1));
+                div()
+                    .relative()
+                    .flex()
+                    .group(group.clone())
+                    .child(div().id(SharedString::from(format!("g-row-{i}"))).flex_1().min_w_0().flex().gap(u(14.)).overflow_x_scroll().restrict_scroll_to_axis().track_scroll(&self.shelves[i]).pb(u(6.)).children(cards))
+                    .child(back)
+                    .child(on)
+                    .into_any_element()
             }
         };
+        let see_all = matches!(&self.rows[i].1, Results::Found(l) if !l.is_empty()).then(|| {
+            let (source_id, query) = (source.id.clone(), self.query.clone());
+            div()
+                .id(SharedString::from(format!("g-all-{i}")))
+                .cursor_pointer()
+                .text_color(rgb(crate::ACCENT_TEXT))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .child("See all ›")
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(SeeAll { source_id: source_id.clone(), query: query.clone() })))
+        });
         div()
             .pt(u(24.))
             .flex()
             .flex_col()
             .gap(u(10.))
-            .child(div().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(MUTED)).child(label.to_uppercase()))
+            .child(div().flex().gap(u(14.)).font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(MUTED)).child(label.to_uppercase()).children(see_all))
             .child(body)
             .into_any_element()
     }
@@ -149,6 +203,9 @@ impl Render for GlobalSearch {
             .id("global-search")
             .size_full()
             .overflow_y_scroll()
+            // Without this a sideways swipe over a row also moves the page up and down
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll)
             .px(u(PAD))
             .pt(u(28.))
             .pb(u(40.))

@@ -9,7 +9,8 @@ pub const NARROW: f32 = 64.;
 
 pub(crate) struct Tip(pub SharedString);
 
-pub(crate) struct Dragged(pub String);
+/// The source being dragged, and whether it is in the pinned group
+pub(crate) struct Dragged(pub String, pub bool);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -37,6 +38,51 @@ pub(crate) fn item(id: impl Into<gpui::ElementId>, short: AnyElement, label: Sha
         .child(short)
         .when(!narrow, |d| d.child(div().flex_1().min_w_0().truncate().child(label)))
         .when(narrow, |d| d.tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into()))
+}
+
+const MOVE: std::time::Duration = std::time::Duration::from_millis(320);
+
+/// Remembers where rows sat last frame so a pin change can slide them from there
+#[derive(Default)]
+pub(crate) struct Reflow {
+    pins: Option<Vec<String>>,
+    at: std::collections::HashMap<String, f32>,
+    from: std::collections::HashMap<String, f32>,
+    changed: Vec<String>,
+    moves: usize,
+    since: Option<std::time::Instant>,
+}
+
+impl Reflow {
+    pub(crate) fn step(&mut self, pins: &[String], rows: impl IntoIterator<Item = (String, f32)>) {
+        let rows: std::collections::HashMap<String, f32> = rows.into_iter().collect();
+        if let Some(old) = self.pins.as_ref().filter(|old| old.as_slice() != pins) {
+            self.changed = old.iter().filter(|p| !pins.contains(p)).chain(pins.iter().filter(|p| !old.contains(p))).cloned().collect();
+            self.from = rows.iter().filter_map(|(k, y)| Some((k.clone(), self.at.get(k)? - y))).collect();
+            self.moves += 1;
+            self.since = Some(std::time::Instant::now());
+        } else if self.since.is_some_and(|t| t.elapsed() > MOVE) {
+            // A row drawn again later must not replay the slide
+            self.from.clear();
+        }
+        self.pins = Some(pins.to_vec());
+        self.at = rows;
+    }
+
+    /// The row that was just pinned or unpinned travels above the others on a solid background
+    pub(crate) fn slide(&self, key: &str, pkg: &str, bg: u32, row: AnyElement) -> AnyElement {
+        let dy = self.from.get(key).copied().unwrap_or(0.);
+        // Ends a little early so the row is back in the list, and clipped by it, when the slide stops
+        let lifted = dy != 0. && self.changed.iter().any(|p| p == pkg) && self.since.is_some_and(|t| t.elapsed() + std::time::Duration::from_millis(40) < MOVE);
+        let moving = div()
+            .flex_none()
+            .relative()
+            .rounded(u(7.))
+            .when(lifted, |d| d.bg(rgb(bg)))
+            .child(row)
+            .with_animation(SharedString::from(format!("move-{key}-{}", self.moves)), Animation::new(MOVE).with_easing(gpui::ease_in_out), move |d, t| d.top(u(dy * (1. - t))));
+        if lifted { gpui::deferred(moving).with_priority(1).into_any_element() } else { moving.into_any_element() }
+    }
 }
 
 pub(crate) fn grip() -> impl IntoElement {
@@ -143,11 +189,40 @@ impl Root {
         cx.notify();
     }
 
+    fn pin_menu(&self, pkg: String, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let text = if self.store.read(cx).prefs().pinned.contains(&pkg) { "Unpin" } else { "Pin to top" };
+        let toggle = div().id("pin-toggle").px(u(12.)).py(u(7.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER))).child(text);
+        let menu = div()
+            .id("pin-menu")
+            .occlude()
+            .w(u(150.))
+            .p(u(5.))
+            .rounded(u(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .shadow_lg()
+            .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
+                this.pin_menu = None;
+                this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.toggle_pin(&pkg)));
+                cx.notify();
+            })))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.pin_menu = None;
+                cx.notify();
+            }));
+        gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(u(8.)).child(menu)).with_priority(2).into_any_element()
+    }
+
     pub(crate) fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.store.read(cx).prefs().sidebar_collapsed;
         let in_screen = self.migrate.is_none();
         let sources = self.registry.read(cx).browsable(self.store.read(cx));
-        let icon_urls: std::collections::HashMap<String, String> = self.registry.read(cx).index.iter().flat_map(|i| i.iter()).map(|e| (e.pkg.clone(), e.icon_url.clone())).collect();
+        let registry = self.registry.read(cx);
+        let mut icon_urls: std::collections::HashMap<String, String> = registry.index.iter().flat_map(|i| i.iter()).map(|e| (e.pkg.clone(), e.icon_url.clone())).collect();
+        for (pkg, icon) in &registry.icons {
+            icon_urls.entry(pkg.clone()).or_insert_with(|| icon.clone());
+        }
         let icons: Vec<Option<std::sync::Arc<gpui::RenderImage>>> = sources
             .iter()
             .map(|s| {
@@ -163,7 +238,23 @@ impl Root {
         let browsing = in_screen && self.tab == Tab::Browse;
         let current = self.browse.read(cx).source_id().map(str::to_string);
         let order: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
-        let source_rows: Vec<_> = sources
+        let pins = self.store.read(cx).prefs().pinned.clone();
+        let pinned = sources.iter().filter(|s| pins.contains(&s.pkg)).count();
+        let divided = pinned > 0 && pinned < sources.len();
+        let divider_h = if narrow { 13. } else { 34. };
+        let keys: Vec<(String, String)> = sources.iter().map(|s| (s.id.clone(), s.pkg.clone())).collect();
+        let mut y = 0.;
+        let mut at = vec![];
+        for (i, (id, _)) in keys.iter().enumerate() {
+            if divided && i == pinned {
+                at.push((String::new(), y));
+                y += divider_h + 2.;
+            }
+            at.push((id.clone(), y));
+            y += 34.;
+        }
+        self.side_moves.step(&pins, at);
+        let mut source_rows: Vec<AnyElement> = sources
             .into_iter()
             .zip(icons)
             .map(|(s, icon)| {
@@ -204,13 +295,14 @@ impl Root {
                 let name: SharedString = name.into();
                 let (grab, target, ids) = (s.id.clone(), s.id.clone(), order.clone());
                 let (here, line) = (s.id.clone(), order.clone());
+                let (pin, pkg) = (pins.contains(&s.pkg), s.pkg.clone());
                 item(SharedString::from(format!("side-{}", s.id)), short, name.clone(), on, narrow)
                     .group("source-row")
                     .when(!narrow, |d| d.child(grip()))
-                    .on_drag(Dragged(grab), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
+                    .on_drag(Dragged(grab, pin), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
                     .drag_over::<Dragged>(move |d, from, _, _| {
                         let at = |id: &str| line.iter().position(|i| i == id);
-                        if from.0 == here {
+                        if from.0 == here || from.1 != pin {
                             d
                         } else if at(&from.0) < at(&here) {
                             d.border_b_2().border_color(rgb(ACCENT))
@@ -219,6 +311,9 @@ impl Root {
                         }
                     })
                     .on_drop(cx.listener(move |this, from: &Dragged, _, cx| {
+                        if from.1 != pin {
+                            return;
+                        }
                         let mut ids = ids.clone();
                         let (Some(a), Some(b)) = (ids.iter().position(|i| *i == from.0), ids.iter().position(|i| *i == target)) else { return };
                         let moved = ids.remove(a);
@@ -229,8 +324,25 @@ impl Root {
                         this.show(Tab::Browse, window, cx);
                         this.browse.update(cx, |b, cx| b.select(&id, cx));
                     }))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.pin_menu = Some((pkg.clone(), ev.position));
+                        cx.notify();
+                    }))
+                    .into_any_element()
             })
             .collect();
+        source_rows = source_rows.into_iter().zip(&keys).map(|(row, (id, pkg))| self.side_moves.slide(id, pkg, crate::PANEL_BG, row)).collect();
+        if divided {
+            let divider = div().flex_none().h(u(divider_h)).map(|d| {
+                if narrow {
+                    d.flex().items_center().px(u(10.)).child(div().w_full().h(gpui::px(1.)).bg(rgb(RULE)))
+                } else {
+                    d.pt(u(12.)).child(label("SOURCES"))
+                }
+            });
+            source_rows.insert(pinned, self.side_moves.slide("", "", crate::PANEL_BG, divider.into_any_element()));
+        }
+        let pin_menu = self.pin_menu.clone().map(|(pkg, at)| self.pin_menu(pkg, at, cx));
 
         let sync = match &self.store.read(cx).sync_status {
             SyncStatus::Idle => None,
@@ -302,7 +414,7 @@ impl Root {
             .flex_none()
             .overflow_hidden()
             .h_full()
-            .bg(rgb(0x11100E))
+            .bg(rgb(crate::PANEL_BG))
             .border_r_1()
             .border_color(rgb(RULE))
             .flex()
@@ -332,7 +444,7 @@ impl Root {
                         .min_h_0()
                         .flex()
                         .flex_col()
-                        .when(!narrow, |d| d.child(label("SOURCES")))
+                        .when(!narrow, |d| d.child(label(if pinned > 0 { "PINNED" } else { "SOURCES" })))
                         .child(div().id("side-sources").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(u(2.)).children(source_rows)),
                 )
             })
@@ -362,10 +474,28 @@ impl Root {
                     .child(div().flex_none().size(u(6.)).rounded(u(3.)).bg(rgb(color)))
                     .when(!narrow, |d| d.child(text))
             }))
+            .children(pin_menu)
             .with_animation(("sidebar", self.sidebar_moves), Animation::new(SLIDE).with_easing(gpui::ease_out_quint()), move |d, t| {
                 let w = from + (to - from) * t;
                 set_sidebar_width(w);
                 d.w(u(w))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reflow;
+
+    #[test]
+    fn rows_slide_from_where_they_were_only_on_a_pin_change() {
+        let rows = |a: &str, b: &str| [(a.to_string(), 0.), (b.to_string(), 34.)];
+        let mut r = Reflow::default();
+        r.step(&[], rows("one", "two"));
+        r.step(&[], rows("two", "one"));
+        assert!(r.from.is_empty(), "dragging a row doesn't slide");
+        r.step(&["one".into()], rows("one", "two"));
+        assert_eq!((r.from["one"], r.from["two"]), (34., -34.));
+        assert_eq!(r.changed, ["one"]);
     }
 }

@@ -1,0 +1,13 @@
+Nano portable for macOS
+
+FIRST LAUNCH
+macOS blocks fresh downloads of apps that aren't signed. Open Terminal, type xattr -cr followed by a space, drag this folder onto the window and press Return. Then open Nano.
+
+YOUR DATA
+Your library, settings, extensions and downloads are kept in the data folder beside Nano.app. Keep the two together when you move them.
+To update, move your data folder into the new copy.
+
+LIMITS
+- The built-in browser keeps its site data on each Mac, outside this folder. On another Mac you may need to pass site checks or sign in to sites again.
+- This download only runs on macOS. Windows and Linux need their own. The Apple silicon (arm64) download doesn't run on Intel Macs.
+- The data folder holds your sync key and tracker sign-ins without encryption, so look after the drive.

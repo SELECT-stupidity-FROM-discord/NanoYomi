@@ -11,7 +11,8 @@ use crate::registry::Registry;
 use crate::store::Store;
 use crate::{BG, HOVER, LINE, MUTED, SURFACE, Source, TEXT, heading};
 use gpui::{
-    AppContext,
+    UniformListScrollHandle,
+    Animation, AnimationExt, AppContext,
     Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, rgb, uniform_list,
 };
@@ -35,6 +36,8 @@ enum Listing {
 }
 
 pub struct Browse {
+    /// Held here so the position survives the reader covering this screen
+    grid: UniformListScrollHandle,
     registry: Entity<Registry>,
     store: Entity<Store>,
     cache: Entity<ImageCache>,
@@ -80,6 +83,7 @@ impl Browse {
             cx.observe(&store, |this, _, cx| this.check_source(cx)),
         ];
         Browse {
+            grid: UniformListScrollHandle::new(),
             registry,
             store,
             cache,
@@ -123,6 +127,7 @@ impl Browse {
                 return; // wait until every extension has loaded
             }
             if first.is_some() || gone {
+                self.forget_search(cx);
                 self.source = first;
                 self.load_filters(cx);
                 self.show(Listing::Popular, cx);
@@ -135,11 +140,32 @@ impl Browse {
         self.source.as_ref().map(|s| s.id.as_str())
     }
 
+    /// A search belongs to the source it was typed into
+    fn forget_search(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.search.update(cx, |s, cx| s.clear(cx));
+    }
+
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.source_id() != Some(id) {
+            self.forget_search(cx);
+        }
         self.source = self.registry.read(cx).source(id);
         self.load_filters(cx);
         let listing = if self.listing == Listing::Search && self.query.is_empty() { Listing::Popular } else { self.listing };
         self.show(listing, cx);
+    }
+
+    /// Opens a source already searching, as See all does from the search of every source
+    pub fn search_for(&mut self, id: &str, query: String, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| {
+            s.clear(cx);
+            s.text = query.clone();
+        });
+        self.query = query;
+        self.source = self.registry.read(cx).source(id);
+        self.load_filters(cx);
+        self.show(Listing::Search, cx);
     }
 
     /// Searches before the filters arrive just go out unfiltered.
@@ -204,6 +230,7 @@ impl Browse {
         self.listing = listing;
         self.generation += 1;
         self.mangas.clear();
+        self.grid = UniformListScrollHandle::new(); // new results start at the top
         self.page = 0;
         self.has_next = false;
         self.loading = false;
@@ -265,6 +292,11 @@ impl Browse {
         let image = self.covers.get(&self.cache, self.source.clone().map(Fetch::Cover), url.as_deref(), |b: &mut Browse| &mut b.covers, cx);
         div()
             .id(("card", i))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                if let Some(source) = this.source.clone() {
+                    crate::menu::show(source, this.mangas[i].clone(), None, ev.position, cx);
+                }
+            }))
             .w(u(self.card_w))
             .flex()
             .flex_col()
@@ -364,6 +396,35 @@ impl Render for Browse {
                 )
         });
 
+        let refresh = self.source.is_some().then(|| {
+            let icon = gpui::svg().path("icons/refresh.svg").size(u(16.)).text_color(rgb(MUTED)).group_hover("browse-refresh", |s| s.text_color(rgb(TEXT)));
+            let icon = if self.loading {
+                icon.with_animation("browse-refresh-spin", Animation::new(std::time::Duration::from_millis(900)).repeat(), |s, t| {
+                    s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::TAU * t)))
+                })
+                .into_any_element()
+            } else {
+                icon.into_any_element()
+            };
+            div()
+                .id("browse-refresh")
+                .group("browse-refresh")
+                .flex_none()
+                .w(u(30.))
+                .h(u(42.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(icon)
+                .tooltip(|_, cx| cx.new(|_| crate::Tip("Refresh".into())).into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Covers that failed get another try too.
+                    this.covers = Default::default();
+                    this.show(this.listing, cx);
+                }))
+        });
+
         let empty = self.source.is_some() && !self.loading && !self.failed && self.page > 0 && self.mangas.is_empty();
         let hint = if listing == Listing::Search && !self.query.is_empty() {
             format!("No results for “{}”. Try fewer words.", self.query)
@@ -420,7 +481,7 @@ impl Render for Browse {
                     .items_end()
                     .gap_4()
                     .child(div().flex_none().max_w_full().child(heading(&title, note)))
-                    .child(div().ml_auto().flex().gap_2().child(self.listing_switch.render("listing", cx.listener(|this, i: &usize, _, cx| {
+                    .child(div().ml_auto().flex().gap_2().children(refresh).child(self.listing_switch.render("listing", cx.listener(|this, i: &usize, _, cx| {
                         this.listing_switch.pick(*i);
                         if let Some(&listing) = this.listings.get(*i)
                             && listing != Listing::Search
@@ -476,6 +537,7 @@ impl Render for Browse {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.grid)
                 .flex_1()
                 .into_any_element()
             })

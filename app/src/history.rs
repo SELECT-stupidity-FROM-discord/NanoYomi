@@ -9,8 +9,9 @@ use crate::registry::Registry;
 use crate::store::{Series, Store, ago, now_ms};
 use crate::{FAINT, MUTED, heading};
 use gpui::{
+    UniformListScrollHandle,
     AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    MouseButton, MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
     prelude::FluentBuilder, rgb, uniform_list,
 };
 use std::ops::Range;
@@ -20,6 +21,8 @@ const PAD: f32 = 40.;
 const GAP: f32 = 24.;
 
 pub struct History {
+    /// Held here so the position survives the reader covering this screen
+    grid: UniformListScrollHandle,
     store: Entity<Store>,
     registry: Entity<Registry>,
     cache: Entity<ImageCache>,
@@ -27,6 +30,8 @@ pub struct History {
     rows: Vec<Series>,
     cols: usize,
     card_w: f32,
+    data_gen: u64,
+    built: Option<u64>,
     _sub: Subscription,
 }
 
@@ -35,8 +40,11 @@ impl EventEmitter<OpenManga> for History {}
 
 impl History {
     pub fn new(store: Entity<Store>, registry: Entity<Registry>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
-        History { store, registry, cache, covers: Covers::default(), rows: vec![], cols: 1, card_w: CARD_W, _sub: sub }
+        let sub = cx.observe(&store, |this, _, cx| {
+            this.data_gen += 1;
+            cx.notify();
+        });
+        History { grid: UniformListScrollHandle::new(), store, registry, cache, covers: Covers::default(), rows: vec![], cols: 1, card_w: CARD_W, data_gen: 0, built: None, _sub: sub }
     }
 
     fn card(&mut self, i: usize, now: i64, cx: &mut Context<Self>) -> AnyElement {
@@ -48,6 +56,11 @@ impl History {
         let w = self.card_w;
         div()
             .id(("history", i))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                let s = &this.rows[i];
+                let source = this.registry.read(cx).source_or_saved(&s.source, &s.source_name);
+                crate::menu::show(source, s.manga.clone(), None, ev.position, cx);
+            }))
             .group("history-card")
             .w(u(w))
             .flex()
@@ -96,13 +109,17 @@ impl History {
                     .text_size(u(12.))
                     .text_color(rgb(FAINT))
                     .truncate()
-                    .child(format!("p.{} / {} · {}", p.page + 1, p.pages, ago(p.at, now))),
+                    .child(if p.pages > 0 {
+                        format!("p.{} / {} · {}", p.page + 1, p.pages, ago(p.at, now))
+                    } else {
+                        format!("p.{} · {}", p.page + 1, ago(p.at, now))
+                    }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 let s = &this.rows[i];
                 let (Some(source), Some(index)) = (this.registry.read(cx).source(&s.source), s.reading_index()) else { return };
                 let page = s.progress.as_ref().map_or(0, |p| p.page);
-                cx.emit(Resume { source, manga: s.manga.clone(), chapters: Arc::new(s.chapters.clone()), index, page });
+                cx.emit(Resume { source, manga: s.manga.clone(), chapters: s.chapters.clone(), index, page });
             }))
             .into_any_element()
     }
@@ -110,20 +127,24 @@ impl History {
 
 impl Render for History {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let undo_count = store.history_undo().len();
-        self.rows = store
-            .history()
-            .into_iter()
-            .filter(|s| !store.hides_series(crate::store::Area::History, s))
-            .cloned()
-            .map(|mut s| {
-                // Chapters after the scanlator filter. Not saved.
-                s.chapters = s.visible();
-                s.hidden_scanlators.clear();
-                s
-            })
-            .collect();
+        let undo_count = self.store.read(cx).history_undo().len();
+        if self.built != Some(self.data_gen) {
+            let store = self.store.read(cx);
+            self.rows = store
+                .history()
+                .into_iter()
+                .filter(|s| !store.hides_series(crate::store::Area::History, s))
+                .cloned()
+                .map(|mut s| {
+                    // Chapters after the scanlator filter. Not saved.
+                    s.chapters = Arc::new(s.visible());
+                    s.hidden_scanlators.clear();
+                    s.scanlators_chosen = true;
+                    s
+                })
+                .collect();
+            self.built = Some(self.data_gen);
+        }
         (self.cols, self.card_w) = grid(crate::content_width(window), PAD, GAP, CARD_W);
         let (count, cols) = (self.rows.len(), self.cols);
         div()
@@ -178,6 +199,7 @@ impl Render for History {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.grid)
                 .flex_1(),
             )
     }

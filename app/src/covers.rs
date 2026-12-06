@@ -96,6 +96,8 @@ pub async fn load_cover(source: &Source, cx: &mut gpui::AsyncApp, url: &str) -> 
 pub enum Fetch {
     Cover(Source),
     Icon,
+    /// A tracker's search result, fetched without an extension
+    Thumb,
     /// A plain web address, sent with the site as its referrer. Light novel covers come this way.
     Web(String),
 }
@@ -136,6 +138,12 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
     match how {
         Fetch::Cover(source) => load_cover(&source, cx, url).await,
         Fetch::Web(referer) => load_web_cover(cx, url, referer).await,
+        Fetch::Thumb => {
+            let url = url.to_string();
+            cx.background_executor()
+                .spawn(async move { images::decode_bytes(crate::extensions::fetch_icon(&url)?, images::fill(88, 128)).await })
+                .await
+        }
         Fetch::Icon => {
             let url = url.to_string();
             cx.background_executor()

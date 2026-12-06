@@ -332,7 +332,7 @@ impl LnApp {
                 item(SharedString::from(format!("side-{}", e.id)), short, name.clone(), on, narrow)
                     .group("source-row")
                     .when(!narrow, |d| d.child(crate::sidebar::grip()))
-                    .on_drag(Dragged(grab), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
+                    .on_drag(Dragged(grab, false), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
                     .drag_over::<Dragged>(move |d, from, _, _| {
                         let at = |id: &str| line.iter().position(|i| i == id);
                         if from.0 == here {

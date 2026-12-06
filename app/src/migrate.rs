@@ -1,6 +1,6 @@
 //! Migration, as in Mihon: move or copy a saved series to another source, keeping your place.
 
-use crate::catalog::small_button;
+use crate::catalog::{chip, small_button};
 use crate::covers::{CARD_H, CARD_W, Covers, Fetch, cover};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
@@ -8,10 +8,11 @@ use crate::registry::Registry;
 use crate::store::{Progress, Series, Store};
 use crate::{FAINT, LINE, MUTED, RULE, Source, TEXT, heading, u};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, rgb,
+    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder, rgb,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const PER_SOURCE: usize = 8;
 const CARD: f32 = 0.7; // result covers at 70% of a library card
@@ -31,10 +32,16 @@ pub struct Migrate {
     store: Entity<Store>,
     cache: Entity<ImageCache>,
     from: Series,
+    /// The source being left, and how many of the series' chapters are downloaded from it
+    old: Source,
+    downloaded: usize,
     targets: Vec<(Source, Found)>,
     picked: Option<(usize, usize)>,
     query: Entity<TextInput>,
     covers: Covers,
+    /// Where each source's row of results is scrolled to, and the arrow slide running on it
+    shelves: Vec<ScrollHandle>,
+    slides: HashMap<usize, Task<()>>,
     status: SharedString,
     busy: bool,
     generation: u64,
@@ -55,15 +62,25 @@ impl Migrate {
             let r = registry.read(cx);
             r.browsable(store.read(cx)).iter().filter(|s| s.id != from.source).filter_map(|s| r.source(&s.id)).map(|s| (s, Found::Searching)).collect()
         };
+        let old = registry.read(cx).source_or_saved(&from.source, &from.source_name);
+        let downloaded = crate::downloads::downloaded(&old, from.title()).len();
         let subs = vec![cx.subscribe(&query, |this, _, _: &InputEvent, cx| this.search(cx))];
-        let mut this = Migrate { store, cache, from, targets, picked: None, query, covers: Covers::default(), status: "".into(), busy: false, generation: 0, _subs: subs };
+        let mut this = Migrate { store, cache, from, old, downloaded, targets, picked: None, query, covers: Covers::default(), shelves: vec![], slides: Default::default(), status: "".into(), busy: false, generation: 0, _subs: subs };
         this.search(cx);
         this
+    }
+
+    fn page(&mut self, t: usize, dir: i32, cx: &mut Context<Self>) {
+        if let Some(slide) = crate::library::page_shelf(self.shelves[t].clone(), dir, cx) {
+            self.slides.insert(t, slide);
+        }
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.picked = None;
+        self.shelves = self.targets.iter().map(|_| ScrollHandle::new()).collect();
+        self.slides.clear();
         let query = self.query.read(cx).text.trim().to_string();
         for (i, (source, found)) in self.targets.iter_mut().enumerate() {
             *found = Found::Searching;
@@ -91,6 +108,10 @@ impl Migrate {
         let Some((t, r)) = self.picked else { return };
         let Found::Results(results) = &self.targets[t].1 else { return };
         let (source, manga, from) = (self.targets[t].0.clone(), results[r].clone(), self.from.clone());
+        let prefs = self.store.read(cx).prefs();
+        let (with_chapters, with_categories) = (!prefs.migrate_skip_chapters, !prefs.migrate_skip_categories);
+        // A copy keeps the old series, so it keeps its downloads too
+        let delete = !keep_old && prefs.migrate_delete_downloads && self.downloaded > 0;
         self.busy = true;
         self.status = format!("Fetching chapters from {}…", source.name).into();
         cx.notify();
@@ -108,25 +129,49 @@ impl Migrate {
                 // The host keeps the search result's URL and title when the details leave them out.
                 let manga = v["manga"].clone();
                 let chapters = v["chapters"].as_array().cloned().unwrap_or_default();
-                let progress = from.progress.as_ref().and_then(|p| map_progress(p, &from.chapters, &chapters));
+                let mut from = from.clone();
+                from.migrate_read_marks();
+                let progress = from.progress.as_ref().filter(|_| with_chapters).and_then(|p| map_progress(p, &from.chapters, &chapters));
+                let (read, bookmarks) = if with_chapters { carry(&from, &chapters) } else { Default::default() };
                 this.store.update(cx, |store, cx| {
                     store.update(&source.id, &source.name, &manga, cx, |s| {
                         s.manga = manga.clone();
-                        s.chapters = chapters;
+                        s.chapters = std::sync::Arc::new(chapters);
                         s.in_library = from.in_library || s.in_library;
                         s.added_at = from.added_at;
-                        if progress.is_some() {
-                            s.progress = progress;
+                        if with_chapters {
+                            s.migrate_read_marks();
+                        }
+                        if let Some(p) = progress {
+                            s.set_progress(p);
+                        }
+                        s.mark(&read, true);
+                        s.bookmarks.extend(bookmarks);
+                        if with_categories {
+                            s.categories = from.categories.clone();
+                        }
+                        for track in &from.tracks {
+                            s.tracks.retain(|t| t.tracker != track.tracker);
+                            s.tracks.push(track.clone());
                         }
                     });
                     if !keep_old {
                         // A record with no library entry and no progress gets dropped.
                         store.update(&from.source, &from.source_name, &from.manga, cx, |s| {
                             s.in_library = false;
-                            s.progress = None;
+                            // Reading history stays on the old series when it wasn't carried over
+                            if with_chapters {
+                                s.clear_progress();
+                            }
                         });
                     }
                 });
+                if delete {
+                    for chapter in from.chapters.iter() {
+                        crate::downloads::delete(&this.old, from.title(), chapter);
+                    }
+                    crate::downloads::get(cx).update(cx, |_, cx| cx.notify());
+                }
                 cx.emit(MigrateEvent::Done { source, manga });
             });
         })
@@ -151,6 +196,15 @@ pub fn name_number(name: &str) -> Option<f64> {
         .iter()
         .find_map(|k| lower.find(k).and_then(|i| number_at(&lower[i + k.len()..])))
         .or_else(|| lower.find(|c: char| c.is_ascii_digit()).and_then(|i| number_at(&lower[i..])))
+}
+
+/// The new chapters to mark read and to bookmark, matched by chapter number as Mihon does
+fn carry(from: &Series, chapters: &[Value]) -> (Vec<String>, Vec<String>) {
+    let url = |c: &Value| c["url"].as_str().unwrap_or_default().to_string();
+    let read_to = from.chapters.iter().filter(|c| from.marks.get(&url(c)) == Some(&true)).filter_map(chapter_number).reduce(f64::max);
+    let bookmarked: Vec<f64> = from.chapters.iter().filter(|c| from.bookmarks.contains(&url(c))).filter_map(chapter_number).collect();
+    let pick = |keep: &dyn Fn(f64) -> bool| chapters.iter().filter(|c| chapter_number(c).is_some_and(keep)).map(url).collect();
+    (pick(&|n| read_to.is_some_and(|to| n <= to)), pick(&|n| bookmarked.contains(&n)))
 }
 
 /// Finds the chapter with the same number, or else the same name.
@@ -194,7 +248,6 @@ impl Render for Migrate {
                             let on = picked == Some((t, r));
                             div()
                                 .id(("pick", t * 1000 + r))
-                                .w(u(w))
                                 .flex_none()
                                 .flex()
                                 .flex_col()
@@ -209,10 +262,30 @@ impl Render for Migrate {
                                     cx.notify();
                                 }))
                                 .child(cover(image, &title, w, h, 0))
-                                .child(div().text_size(u(12.5)).line_clamp(2).child(title))
+                                .child(div().w(u(w)).text_size(u(12.5)).line_clamp(2).child(title))
                         })
                         .collect();
-                    div().id(("results", t)).flex().gap(u(12.)).overflow_x_scroll().children(cards).into_any_element()
+                    let group = SharedString::from(format!("m-shelf-{t}"));
+                    let arrow = |dir: i32| {
+                        let left = dir < 0;
+                        let id = SharedString::from(format!("m-arrow-{t}-{dir}"));
+                        crate::library::shelf_arrow(id, if left { "‹" } else { "›" }, left, group.clone(), cx.listener(move |this, _, _, cx| {
+                            this.page(t, dir, cx);
+                            cx.stop_propagation();
+                        }))
+                        // Centred on the cover, inside the card's padding and border
+                        .top(u(6.))
+                        .h(u(h))
+                    };
+                    let (back, on) = (arrow(-1), arrow(1));
+                    div()
+                        .relative()
+                        .flex()
+                        .group(group.clone())
+                        .child(div().id(("results", t)).flex_1().min_w_0().flex().gap(u(12.)).overflow_x_scroll().restrict_scroll_to_axis().track_scroll(&self.shelves[t]).children(cards))
+                        .child(back)
+                        .child(on)
+                        .into_any_element()
                 }
             };
             rows.push(
@@ -228,6 +301,27 @@ impl Render for Migrate {
             );
         }
         let can = picked.is_some() && !self.busy;
+        let prefs = self.store.read(cx).prefs();
+        let mut choices = vec![("Chapters", !prefs.migrate_skip_chapters), ("Categories", !prefs.migrate_skip_categories)];
+        if self.downloaded > 0 {
+            choices.push(("Delete downloads", prefs.migrate_delete_downloads));
+        }
+        let choices: Vec<_> = choices
+            .into_iter()
+            .map(|(name, on)| {
+                let label = if on { format!("✓ {name}") } else { name.to_string() };
+                chip(name, label, on).on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.edit_prefs(cx, |p| match name {
+                            "Chapters" => p.migrate_skip_chapters = on,
+                            "Categories" => p.migrate_skip_categories = on,
+                            _ => p.migrate_delete_downloads = !on,
+                        })
+                    });
+                    cx.notify();
+                }))
+            })
+            .collect();
         div()
             .size_full()
             .flex()
@@ -248,6 +342,8 @@ impl Render for Migrate {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    // Without this a sideways swipe over a row also moves the page up and down
+                    .restrict_scroll_to_axis()
                     .px(u(40.))
                     .pt(u(8.))
                     .when(self.targets.is_empty(), |d| d.child(div().pt(u(24.)).text_color(rgb(MUTED)).child("No other sources installed. Add one in Extensions.")))
@@ -256,14 +352,25 @@ impl Render for Migrate {
             .child(
                 div()
                     .px(u(40.))
-                    .py(u(16.))
+                    .pt(u(14.))
                     .border_t_1()
                     .border_color(rgb(LINE))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(div().mr(u(4.)).text_size(u(13.)).text_color(rgb(MUTED)).child("Include"))
+                    .children(choices),
+            )
+            .child(
+                div()
+                    .px(u(40.))
+                    .py(u(14.))
                     .flex()
                     .items_center()
                     .gap(u(10.))
                     .child(div().flex_1().text_size(u(13.)).text_color(rgb(MUTED)).child(if self.status.is_empty() {
-                        SharedString::from("Pick the matching series. Progress carries over by chapter number.")
+                        SharedString::from("Pick the matching series. Chapters are matched by number.")
                     } else {
                         self.status.clone()
                     }))
@@ -277,6 +384,17 @@ impl Render for Migrate {
                     ),
             )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn read_chapters_and_bookmarks_carry_over_by_number() {
+    let chapter = |url: &str, n: f64| json!({ "url": url, "name": format!("Ch. {n}"), "chapterNumber": n });
+    let mut from = Series { source: "1".into(), source_name: "A".into(), manga: json!({}), in_library: true, added_at: 0, chapters: std::sync::Arc::new(vec![chapter("/a/3", 3.), chapter("/a/2", 2.), chapter("/a/1", 1.)]), progress: None, hidden_scanlators: vec![], scanlators_chosen: false, sync: None, sync1: None, marks: Default::default(), bookmarks: Default::default(), categories: vec![], tracks: vec![], independent_chapters: true, history_cleared_at: 0, chapter_progress: Default::default() };
+    from.mark(&["/a/2".into()], true);
+    from.toggle_bookmark("/a/3");
+    let new = [chapter("/b/3", 3.), chapter("/b/2", 2.), chapter("/b/1", 1.)];
+    assert_eq!(carry(&from, &new), (vec!["/b/2".to_string(), "/b/1".to_string()], vec!["/b/3".to_string()]), "everything up to the highest read chapter");
 }
 
 #[cfg(test)]

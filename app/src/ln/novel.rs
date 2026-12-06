@@ -257,7 +257,7 @@ impl NovelView {
                     ),
             )
             .children(self.error.clone().map(|e| div().text_color(rgb(ACCENT_TEXT)).child(e)))
-            .when(!n.summary.is_empty(), |d| d.child(div().text_size(u(14.)).line_height(relative(1.55)).text_color(rgb(BODY)).child(crate::rich::render(&n.summary))))
+            .when(!n.summary.is_empty(), |d| d.child(div().text_size(u(14.)).line_height(relative(1.55)).text_color(rgb(BODY)).child(crate::rich::render_blocks(&crate::rich::parse(&n.summary)))))
             .into_any_element()
     }
 

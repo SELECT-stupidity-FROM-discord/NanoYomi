@@ -53,6 +53,18 @@ impl ImageCache {
         self.entries.contains_key(key)
     }
 
+    pub fn bytes_of(&self, key: &str) -> Option<usize> {
+        self.entries.get(key).map(|e| e.bytes)
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub fn size_of(&self, key: &str) -> Option<(u32, u32)> {
+        self.entries.get(key).map(|e| picture_size(&e.picture))
+    }
+
     /// Returns the evicted tiles (never the new ones) for `cx.drop_image`.
     pub fn insert(&mut self, key: String, picture: Picture) -> Vec<Arc<RenderImage>> {
         let mut evicted: Vec<Arc<RenderImage>> = self.remove(&key).into_iter().flat_map(|p| p.to_vec()).collect();

@@ -173,7 +173,8 @@ impl Views {
         }
         let loaded = Arc::new(AtomicBool::new(false));
         let flag = loaded.clone();
-        let mut builder = crate::webviews::builder()
+        let mut context = crate::webviews::context();
+        let mut builder = crate::webviews::builder(&mut context)
             .with_url(format!("{origin}/"))
             .with_bounds(wry::Rect {
                 position: wry::dpi::LogicalPosition::new(-10000., 0.).into(),
@@ -190,7 +191,11 @@ impl Views {
         if !agent.is_empty() {
             builder = builder.with_user_agent(&agent);
         }
-        match builder.build_as_child(window) {
+        #[cfg(target_os = "linux")]
+        let built = crate::webviews::native::build(builder, 1000., 700.);
+        #[cfg(not(target_os = "linux"))]
+        let built = builder.build_as_child(window);
+        match built {
             Ok(view) => {
                 crate::webviews::native::keep_running_hidden(&view);
                 self.0.insert(origin.to_string(), (view, loaded.clone()));
