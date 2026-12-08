@@ -447,7 +447,7 @@ fn outgoing_since(s: &Series, old: Option<&Snapshot>, raw: Option<Raw>, now: i64
             )
         });
         // Only an explicit unread here clears a read from the phone.
-        let unread_here = s.marks.get(url) == Some(&false);
+        let unread_here = s.marks.get(url) == Some(&false) || (!read[i] && old.is_some_and(|o| o.marks.get(url) == Some(&true)));
         let send_read = (read[i] && !was_read) || (unread_here && was_read);
         let bookmarked = s.bookmarks.contains(url);
         let page_now = p.map_or(0, |p| p.page as i64);
@@ -1713,5 +1713,18 @@ mod tests {
         let (_, raw) = incoming(&mut list, &one_chapter(false, false), None, &HashMap::new(), false).unwrap();
         incoming(&mut list, &one_chapter(false, false), Some(raw), &HashMap::new(), false).unwrap();
         assert_eq!(list[0].marks.get("/c1"), Some(&true));
+    }
+
+    #[test]
+    fn an_unread_taken_from_one_server_copy_goes_on_to_the_other() {
+        let mut s = series();
+        s.mark(&["/c1".into()], true);
+        let old = Snapshot::of(&s);
+        s.marks.remove("/c1");
+        let mut raw = Raw::default();
+        raw.update(&one_chapter(true, false));
+        let (out, _) = outgoing_since(&s, Some(&old), Some(raw), 1000);
+        let sent = out.all(M_CHAPTERS).filter_map(Msg::parse).find(|c| c.str(C_URL) == "/c1");
+        assert_eq!(sent.and_then(|c| c.bool(C_READ)), Some(false));
     }
 }
