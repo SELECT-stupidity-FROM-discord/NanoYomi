@@ -4,7 +4,7 @@ use crate::store::{Progress, Series, Store, Track, now_ms};
 use gpui::{App, Entity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -581,8 +581,11 @@ fn incoming_from(
         None => return None,
     };
     let mut raw = raw.unwrap_or_default();
-    raw.update(m);
     let s = &mut series[ix];
+    let synced = if v1 { s.sync1.is_some() } else { s.sync.is_some() };
+    let had = |field| -> HashSet<String> { raw.chapters.iter().filter(|(_, c)| synced && c.bool(field) == Some(true)).map(|(url, _)| url.clone()).collect() };
+    let (had_read, had_bookmark) = (had(C_READ), had(C_BOOKMARK));
+    raw.update(m);
     if s.chapters.is_empty() {
         let mut list: Vec<&Msg> = raw.chapters.values().collect();
         list.sort_by_key(|c| c.int(C_ORDER));
@@ -614,7 +617,7 @@ fn incoming_from(
             at: h.int(H_READ_AT),
         }
     });
-    // Read flags and bookmarks from other devices. Absence never clears one, like the rest of sync.
+    // Mihon leaves false fields out.
     let visible = s.visible();
     let derived = s.read_flags(&visible);
     let mut read_by_url: HashMap<&str, bool> = HashMap::with_capacity(visible.len());
@@ -625,18 +628,19 @@ fn incoming_from(
     }
     for c in m.all(M_CHAPTERS).filter_map(Msg::parse) {
         let url = c.str(C_URL);
-        if c.bool(C_BOOKMARK) == Some(true) {
+        let (read, bookmark) = (c.bool(C_READ), c.bool(C_BOOKMARK));
+        if bookmark == Some(true) {
             s.bookmarks.insert(url.clone());
-        } else if c.bool(C_BOOKMARK) == Some(false) {
+        } else if bookmark == Some(false) || had_bookmark.contains(&url) {
             s.bookmarks.remove(&url);
         }
         let read_here = read_by_url.get(url.as_str()).copied();
-        match c.bool(C_READ) {
+        match read {
             Some(true) if read_here != Some(true) => {
                 s.marks.insert(url.clone(), true);
                 s.chapter_progress.remove(&url);
             }
-            Some(false) if s.marks.get(&url) == Some(&true) => {
+            None | Some(false) if s.marks.get(&url) == Some(&true) && (read.is_some() || had_read.contains(&url)) => {
                 s.marks.remove(&url);
                 s.chapter_progress.remove(&url);
             }
@@ -857,9 +861,9 @@ fn v1_put(cfg: &Config, body: &Msg, etag: &str) -> Result<Option<String>, String
 
 /// Keeps the old whole-library file in step too, if the server has one.
 async fn v1_pass(store: &Entity<Store>, cfg: &mut Config, cx: &mut gpui::AsyncApp) -> Result<usize, String> {
-    let dirty = store.read_with(cx, |s, _| s.sync_dirty_v1());
-    // With changes to send, fetch the file itself.
-    let etag = if dirty { String::new() } else { cfg.v1_etag.clone() };
+    let fetch = store.read_with(cx, |s, _| s.sync_dirty_v1() || !s.sync_dir().join("v1").exists());
+    // Changes or no copy yet, so fetch it.
+    let etag = if fetch { String::new() } else { cfg.v1_etag.clone() };
     let c = cfg.clone();
     enum V1Parsed {
         Skip,
@@ -1186,6 +1190,10 @@ impl Store {
     }
 
     fn mark_synced_v1(&mut self, sent: Vec<Sent>, cx: &mut gpui::Context<Self>) {
+        let dir = self.sync_dir().join("v1");
+        for s in &sent {
+            s.raw.save(&dir, &s.source, &s.url);
+        }
         self.edit_series(cx, |series| {
             for x in sent {
                 if let Some(s) = series.iter_mut().find(|s| s.source == x.source && s.url() == x.url) {
@@ -1196,10 +1204,13 @@ impl Store {
     }
 
     fn apply_v1(&mut self, reply: &Reply, cx: &mut gpui::Context<Self>) -> usize {
+        let dir = self.sync_dir().join("v1");
         let mut taken = 0;
         self.edit_series(cx, |series| {
             for m in &reply.mangas {
-                if merge_series(series, m, None, &reply.sources, true).is_some() {
+                let (source, url) = ((m.int(M_SOURCE) as u64).to_string(), m.str(M_URL));
+                if let Some((_, raw)) = merge_series(series, m, Raw::load(&dir, &source, &url), &reply.sources, true) {
+                    raw.save(&dir, &source, &url);
                     taken += 1;
                 }
             }
@@ -1666,5 +1677,41 @@ mod tests {
         incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
         assert_eq!(list[0].marks.get("/c1"), None);
         assert!(!list[0].chapter_progress.contains_key("/c1"));
+    }
+
+    fn one_chapter(read: bool, bookmark: bool) -> Msg {
+        let mut c = Msg::default();
+        c.set_str(C_URL, "/c1");
+        if read {
+            c.set_int(C_READ, 1);
+        }
+        if bookmark {
+            c.set_int(C_BOOKMARK, 1);
+        }
+        let mut m = new_manga(&series());
+        m.push(M_CHAPTERS, &c);
+        m
+    }
+
+    #[test]
+    fn unread_on_another_device_arrives_as_a_missing_flag() {
+        for v1 in [false, true] {
+            let mut list = vec![series()];
+            let (_, raw) = incoming_from(&mut list, &one_chapter(true, true), None, &HashMap::new(), false, v1).unwrap();
+            assert_eq!(list[0].marks.get("/c1"), Some(&true));
+            incoming_from(&mut list, &one_chapter(false, false), Some(raw), &HashMap::new(), false, v1).unwrap();
+            assert_eq!(list[0].marks.get("/c1"), None);
+            assert!(!list[0].bookmarks.contains("/c1"));
+        }
+    }
+
+    #[test]
+    fn a_read_the_server_never_had_survives() {
+        let mut s = series();
+        s.mark(&["/c1".into()], true);
+        let mut list = vec![s];
+        let (_, raw) = incoming(&mut list, &one_chapter(false, false), None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &one_chapter(false, false), Some(raw), &HashMap::new(), false).unwrap();
+        assert_eq!(list[0].marks.get("/c1"), Some(&true));
     }
 }
