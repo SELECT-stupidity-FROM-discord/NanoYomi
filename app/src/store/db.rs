@@ -29,6 +29,58 @@ const MIGRATIONS: &[&str] = &[
      WHERE s.read_url IS NOT NULL AND s.read_page IS NOT NULL AND s.read_pages IS NOT NULL AND s.read_pages > 0
        AND NOT EXISTS (SELECT 1 FROM marks m WHERE m.key = s.key AND m.kind = 0 AND m.chapter = s.read_url AND m.read = 0);",
     "ALTER TABLE trackers ADD COLUMN score_format TEXT NOT NULL DEFAULT '';",
+    // Separate category ids with its position
+    "CREATE TABLE categories_new (
+        id INTEGER PRIMARY KEY,
+        pos INTEGER NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        sort INTEGER NOT NULL UNIQUE,
+        flags INTEGER NOT NULL,
+        uid INTEGER NOT NULL,
+        version INTEGER NOT NULL
+    );
+    INSERT INTO categories_new (id, pos, name, sort, flags, uid, version)
+    SELECT sort + 1, pos, name, sort, flags, uid, version
+    FROM categories;
+    DROP TABLE categories;
+    ALTER TABLE categories_new RENAME TO categories;",
+    // Update category references to use id instead of order
+    "
+    DELETE FROM series_categories
+    WHERE kind = 0
+    AND category NOT IN (
+        SELECT sort FROM categories
+    );
+
+    UPDATE series_categories
+    SET category = category + 1;
+
+    DELETE FROM setting_items
+    WHERE key = 'nsfw_categories'
+    AND CAST(value AS INTEGER) NOT IN (
+        SELECT sort FROM categories
+    );
+
+    UPDATE setting_items
+    SET value = CAST(value AS INTEGER) + 1
+    WHERE key = 'nsfw_categories';
+    ",
+    // Create a table that stores category order snapshot for each sync version
+    "
+    CREATE TABLE IF NOT EXISTS sent_category_orders (
+        key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE,
+        kind INTEGER NOT NULL,
+        pos INTEGER NOT NULL,
+        category_order INTEGER NOT NULL,
+        PRIMARY KEY (key, kind, pos)
+    ) WITHOUT ROWID;
+
+    INSERT INTO sent_category_orders (key, kind, pos, category_order)
+    SELECT sc.key, sc.kind, sc.pos, c.sort
+    FROM series_categories sc
+    JOIN categories c ON c.id = sc.category
+    WHERE sc.kind != 0;
+    ",
 ];
 
 const SCHEMA: &str = "
@@ -36,7 +88,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value);
 CREATE TABLE IF NOT EXISTS setting_items (key TEXT NOT NULL, sub TEXT NOT NULL, pos INTEGER NOT NULL, value, PRIMARY KEY (key, sub, pos)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fonts (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS repos (pos INTEGER PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS categories (pos INTEGER PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS categories (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL UNIQUE, name TEXT NOT NULL, sort INTEGER NOT NULL UNIQUE, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access TEXT NOT NULL, refresh TEXT NOT NULL, expires INTEGER NOT NULL, user TEXT NOT NULL, user_id INTEGER NOT NULL, score_format TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS series (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, manga TEXT NOT NULL,
@@ -51,6 +103,13 @@ CREATE TABLE IF NOT EXISTS marks (key TEXT NOT NULL REFERENCES series(key) ON DE
 CREATE TABLE IF NOT EXISTS bookmarks (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, chapter TEXT NOT NULL, PRIMARY KEY (key, kind, chapter)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chapter_progress (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, chapter TEXT NOT NULL, page INTEGER NOT NULL, pages INTEGER NOT NULL, PRIMARY KEY (key, chapter)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS series_categories (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, pos INTEGER NOT NULL, category INTEGER NOT NULL, PRIMARY KEY (key, kind, pos)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sent_category_orders (
+    key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE,
+    kind INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    category_order INTEGER NOT NULL,
+    PRIMARY KEY (key, kind, pos)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tracks (
     key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, pos INTEGER NOT NULL, tracker INTEGER NOT NULL, library_id INTEGER NOT NULL,
     media_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, last_read REAL NOT NULL, total INTEGER NOT NULL, score REAL NOT NULL, status INTEGER NOT NULL,
@@ -362,7 +421,7 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         read.map(|p| p.pages as i64),
         read.map(|p| p.at),
     ])?;
-    for table in ["hidden_scanlators", "sent", "marks", "bookmarks", "chapter_progress", "series_categories", "tracks"] {
+    for table in ["hidden_scanlators", "sent", "marks", "bookmarks", "chapter_progress", "series_categories", "sent_category_orders", "tracks"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE key = ?1"))?.execute([key])?;
     }
     let mut hidden = tx.prepare_cached("INSERT INTO hidden_scanlators(key, pos, name) VALUES(?1, ?2, ?3)")?;
@@ -373,6 +432,9 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
     let mut mark = tx.prepare_cached("INSERT INTO marks(key, kind, chapter, read) VALUES(?1, ?2, ?3, ?4)")?;
     let mut bookmark = tx.prepare_cached("INSERT INTO bookmarks(key, kind, chapter) VALUES(?1, ?2, ?3)")?;
     let mut category = tx.prepare_cached("INSERT INTO series_categories(key, kind, pos, category) VALUES(?1, ?2, ?3, ?4)")?;
+    let mut category_order = tx.prepare_cached(
+        "INSERT INTO sent_category_orders(key, kind, pos, category_order) VALUES(?1, ?2, ?3, ?4)"
+    )?;
     let mut track = tx.prepare_cached(
         "INSERT INTO tracks(key, kind, pos, tracker, library_id, media_id, url, title, last_read, total, score, status, started, finished, private)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -381,6 +443,15 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         if let Some(x) = v.sent {
             let p = x.progress.as_ref();
             sent.execute(params![key, v.kind, x.in_library, p.map(|p| p.0.as_str()), p.map(|p| p.1 as i64), p.map(|p| p.2)])?;
+
+            for (i, order) in x.category_orders.iter().enumerate() {
+                category_order.execute(params![
+                    key,
+                    v.kind,
+                    i as i64,
+                    order
+                ])?;
+            }
         }
         for (chapter, read) in v.marks {
             mark.execute(params![key, v.kind, chapter, read])?;
@@ -432,9 +503,9 @@ fn write_group(tx: &Transaction, group: &str, d: &Data) -> Res<()> {
         }
         "categories" => {
             tx.execute("DELETE FROM categories", [])?;
-            let mut put = tx.prepare_cached("INSERT INTO categories(pos, name, sort, flags, uid, version) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
+            let mut put = tx.prepare_cached("INSERT INTO categories(id, pos, name, sort, flags, uid, version) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
             for (i, c) in d.categories.iter().enumerate() {
-                put.execute(params![i as i64, c.name, c.order, c.flags, c.uid, c.version])?;
+                put.execute(params![c.id, i as i64, c.name, c.order, c.flags, c.uid, c.version])?;
             }
         }
         _ => {
@@ -518,8 +589,8 @@ impl Db {
             apply_settings(&mut data, scalars, items, fonts);
             data.repos = conn.prepare("SELECT url, name, key FROM repos ORDER BY pos")?.query_map([], |r| Ok(Repo { url: r.get(0)?, name: r.get(1)?, key: r.get(2)? }))?.collect::<Result<_, _>>()?;
             data.categories = conn
-                .prepare("SELECT name, sort, flags, uid, version FROM categories ORDER BY pos")?
-                .query_map([], |r| Ok(Category { name: r.get(0)?, order: r.get(1)?, flags: r.get(2)?, uid: r.get(3)?, version: r.get(4)? }))?
+                .prepare("SELECT id, name, sort, flags, uid, version FROM categories ORDER BY pos")?
+                .query_map([], |r| Ok(Category {id: r.get(0)?, name: r.get(1)?, order: r.get(2)?, flags: r.get(3)?, uid: r.get(4)?, version: r.get(5)? }))?
                 .collect::<Result<_, _>>()?;
             for row in conn.prepare("SELECT tracker, access, refresh, expires, user, user_id, score_format FROM trackers")?.query_map([], |r| {
                 Ok((r.get::<_, i64>(0)?, Login { access: r.get(1)?, refresh: r.get(2)?, expires: r.get(3)?, user: r.get(4)?, user_id: r.get(5)?, score_format: r.get(6)? }))
@@ -608,6 +679,23 @@ impl Db {
             let (key, kind, category) = row?;
             if let Some(p) = index.get(key.as_str()).and_then(|&i| part(&mut data.series[i], kind)) {
                 p.categories.push(category);
+            }
+        }
+        for row in conn.prepare("SELECT key, kind, category_order FROM sent_category_orders ORDER BY key, kind, pos")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?,)))? {
+            let (key, kind, category_order) = row?;
+
+            if let Some(&i) = index.get(key.as_str()) {
+                let s = &mut data.series[i];
+
+                let snapshot = match kind {
+                    1 => s.sync.as_mut().map(|m| &mut m.sent),
+                    2 => s.sync1.as_mut().map(|m| &mut m.sent),
+                    _ => None,
+                };
+
+                if let Some(snapshot) = snapshot {
+                    snapshot.category_orders.push(category_order);
+                }
             }
         }
         for row in conn
@@ -769,7 +857,8 @@ mod tests {
             progress: Some((format!("/s{n}/c1"), n as usize + 2, n + 300)),
             marks: [(format!("/s{n}/c1"), true), (format!("/s{n}/c2"), false)].into(),
             bookmarks: [format!("/s{n}/c3")].into(),
-            categories: vec![n, n + 1],
+            categories: vec![n + 1, n + 2],
+            category_orders: vec![n, n + 1],
             tracks: vec![track(n)],
         };
         let series = Series {
@@ -786,7 +875,7 @@ mod tests {
             sync1: Some(Meta { sent: snapshot(20) }),
             marks: [("/full/c1".to_string(), true), ("/full/c2".to_string(), false)].into(),
             bookmarks: ["/full/c1".to_string(), "/full/c2".to_string()].into(),
-            categories: vec![3, 1],
+            categories: vec![2],
             tracks: vec![track(1), track(2)],
             independent_chapters: false,
             history_cleared_at: 13,
@@ -823,11 +912,11 @@ mod tests {
                 nsfw: Nsfw { all: true, mixed: true, library: true, updates: true, history: true, downloaded: true, sources: true, extensions: true },
                 nsfw_sources: vec!["5".into(), "6".into()],
                 mixed_sources: vec!["7".into()],
-                nsfw_categories: vec![2, 1],
+                nsfw_categories: vec![2],
             },
             sync: Config { host: "http://sync".into(), key: "k".into(), device_id: "d".into(), cursor: 15, v1_etag: "e".into() },
             repos: vec![Repo { url: "https://r.example/index.json".into(), name: "R".into(), key: "ab".repeat(32) }],
-            categories: vec![Category { name: "Reading".into(), order: 1, flags: 2, uid: 3, version: 4 }],
+            categories: vec![Category { id: 2, name: "Reading".into(), order: 1, flags: 2, uid: 3, version: 4 }],
             categories_changed: true,
             deleted_categories: vec!["Old".into(), "Older".into()],
             trackers: [(1, Login { access: "a".into(), refresh: "r".into(), expires: 16, user: "u".into(), user_id: 17, score_format: "POINT_100".into() })].into(),
@@ -936,6 +1025,14 @@ mod tests {
         let mut db = Db::new(path.clone());
         let back = db.load().expect("add an upgrade step to MIGRATIONS for the change to the tables").unwrap();
         let mut expected = full();
+        for s in &mut expected.series {
+            if let Some(sync) = &mut s.sync {
+                sync.sent.category_orders.clear();
+            }
+            if let Some(sync1) = &mut s.sync1 {
+                sync1.sent.category_orders.clear();
+            }
+        }
         // Settings added since the file was written
         expected.prefs.pinned.clear();
         expected.prefs.double_page = false;
