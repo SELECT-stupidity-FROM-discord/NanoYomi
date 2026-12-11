@@ -934,8 +934,9 @@ async fn v1_pass(store: &Entity<Store>, cfg: &mut Config, cx: &mut gpui::AsyncAp
     let V1Parsed::Got { bytes, tag, remote, reply } = parsed else { return Ok(0) };
     let taken = store.update(cx, |s, cx| s.apply_v1(&reply, cx));
     cfg.v1_etag = tag.clone();
-    let (body, sent) = store.read_with(cx, |s, _| s.v1_outgoing(&remote));
-    if sent.is_empty() {
+    let (mut body, sent) = store.read_with(cx, |s, _| s.v1_outgoing(&remote));
+    let repaired = fill_library_ids(&mut body);
+    if sent.is_empty() && !repaired {
         store.update(cx, |s, cx| s.set_v1_etag(tag, cx));
         return Ok(taken);
     }
@@ -1148,6 +1149,27 @@ pub struct Sent {
     url: String,
     snapshot: Snapshot,
     raw: Raw,
+}
+
+fn fill_library_ids(body: &mut Msg) -> bool {
+    let mut filled = false;
+    for (n, v) in &mut body.0 {
+        let (&mut B_MANGA, Val::Bytes(b)) = (n, v) else { continue };
+        let Some(mut manga) = Msg::parse(b) else { continue };
+        let mut changed = false;
+        for (n, v) in &mut manga.0 {
+            let (&mut M_TRACKING, Val::Bytes(t)) = (n, v) else { continue };
+            let Some(mut track) = Msg::parse(t).filter(|t| t.get(T_LIBRARY_ID).is_none()) else { continue };
+            track.set_int(T_LIBRARY_ID, 0);
+            *t = track.encode();
+            changed = true;
+        }
+        if changed {
+            *b = manga.encode();
+            filled = true;
+        }
+    }
+    filled
 }
 
 /// The old file with our changes laid into it.
@@ -1809,6 +1831,21 @@ mod tests {
         let (_, raw) = incoming(&mut list, &one_chapter(false, false), None, &HashMap::new(), false, &categories()).unwrap();
         incoming(&mut list, &one_chapter(false, false), Some(raw), &HashMap::new(), false, &categories()).unwrap();
         assert_eq!(list[0].marks.get("/c1"), Some(&true));
+    }
+
+    #[test]
+    fn a_library_id_the_server_dropped_is_put_back() {
+        let mut track = Msg::default();
+        track.set_int(T_SYNC_ID, 1);
+        let mut manga = Msg::default();
+        manga.push(M_TRACKING, &track);
+        let mut body = Msg::default();
+        body.push(B_MANGA, &manga);
+        assert!(fill_library_ids(&mut body));
+        let manga = Msg::parse(body.all(B_MANGA).next().unwrap()).unwrap();
+        let track = Msg::parse(manga.all(M_TRACKING).next().unwrap()).unwrap();
+        assert_eq!(track.get(T_LIBRARY_ID), Some(&Val::Varint(0)));
+        assert!(!fill_library_ids(&mut body));
     }
 
     #[test]
