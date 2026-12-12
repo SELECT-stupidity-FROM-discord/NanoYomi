@@ -325,6 +325,24 @@ mod tests {
     }
 
     #[test]
+    fn fetch_encodes_an_address_the_way_a_browser_does() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut s = listener.incoming().next().unwrap().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap().to_string();
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}", line.len()).unwrap();
+        });
+        let js = Js::spawn("module.exports = { id: 'u', get: async (u) => (await fetch(u)).text() };".into(), std::env::temp_dir().join("nano-ln-test-storage3.json"));
+        futures::executor::block_on(js.meta()).unwrap();
+        let line = futures::executor::block_on(js.call("get", serde_json::json!([format!("http://127.0.0.1:{port}/a b/\u{e9}%20?q=x y")]))).unwrap();
+        assert_eq!(line, "GET /a%20b/%C3%A9%20?q=x%20y HTTP/1.1");
+    }
+
+    #[test]
     fn a_cloudflare_check_is_reported_then_passes_with_its_cookie() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
