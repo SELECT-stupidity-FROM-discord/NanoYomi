@@ -253,8 +253,11 @@ impl LnApp {
 
     fn read_stored(&mut self, ev: &ReadChapter, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.store.read(cx).get(&ev.source, &ev.path).cloned() else { return };
-        let index = n.chapters.iter().position(|c| c.path == ev.chapter).unwrap_or_else(|| n.resume_index());
-        self.open_reader(n, index, window, cx);
+        let index = n.chapters.iter().position(|c| c.path == ev.chapter).or_else(|| n.resume_at().map(|(i, _)| i));
+        match index {
+            Some(i) => self.open_reader(n, i, window, cx),
+            None => self.open_novel(&ev.source, &ev.path, window, cx),
+        }
     }
 
     fn open_reader(&mut self, novel: Novel, index: usize, window: &mut Window, cx: &mut Context<Self>) {
