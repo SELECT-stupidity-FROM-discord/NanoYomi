@@ -424,7 +424,9 @@ function multipart(fd) {
 }
 
 globalThis.fetch = async (input, init = {}) => {
-  const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+  const raw = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+  // Encode like a browser does.
+  const url = raw.trim().replace(/[^\x21-\x7e]|["<>`{}]/gu, encodeURIComponent);
   const headers = new Headers(typeof input === 'object' && input.headers ? input.headers : undefined);
   new Headers(init.headers).forEach((v, k) => headers.set(k, v));
   let body = init.body;
