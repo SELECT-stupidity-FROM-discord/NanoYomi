@@ -86,6 +86,14 @@ impl NovelView {
         &self.novel
     }
 
+    pub fn close_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.row_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.source.clone() else {
             self.error = Some(format!("{} isn't installed. Install it in Extensions to refresh this novel.", self.novel.source_name).into());
@@ -142,9 +150,14 @@ impl NovelView {
     }
 
     fn toggle_library(&mut self, cx: &mut Context<Self>) {
+        if self.novel.in_library {
+            let (source, path) = (self.novel.source.clone(), self.novel.path.clone());
+            self.store.update(cx, |s, cx| s.remove_from_library(&source, &path, cx));
+            return;
+        }
         self.ensure_stored(cx);
-        let (source, path, on) = (self.novel.source.clone(), self.novel.path.clone(), !self.novel.in_library);
-        self.store.update(cx, |s, cx| s.set_in_library(&source, &path, on, cx));
+        let (source, path) = (self.novel.source.clone(), self.novel.path.clone());
+        self.store.update(cx, |s, cx| s.set_in_library(&source, &path, true, cx));
     }
 
     fn mark(&mut self, paths: Vec<String>, read: bool, cx: &mut Context<Self>) {
