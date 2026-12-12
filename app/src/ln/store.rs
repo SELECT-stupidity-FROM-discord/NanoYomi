@@ -68,6 +68,8 @@ pub struct Novel {
     /// Per-chapter scroll progress (0 to 1), by path.
     pub chapter_progress: BTreeMap<String, f32>,
     pub progress: Option<Progress>,
+    /// Timestamp of the last explicit history clear.
+    pub history_cleared_at: i64,
 }
 
 impl Novel {
@@ -136,6 +138,11 @@ impl Novel {
         p.scroll = p.scroll.clamp(0., 1.);
         self.chapter_progress.insert(p.chapter.clone(), p.scroll);
         self.progress = Some(p);
+    }
+
+    pub fn clear_progress(&mut self) {
+        self.progress = None;
+        self.chapter_progress.clear();
     }
 
     pub fn resume_scroll(&self, chapter_path: &str) -> f32 {
@@ -226,13 +233,28 @@ pub(crate) struct Data {
     pub(crate) prefs: Prefs,
 }
 
+#[derive(Clone)]
+pub enum HistoryEntry {
+    Kept {
+        source: String,
+        path: String,
+        progress: Progress,
+        chapter_progress: BTreeMap<String, f32>,
+        prev_cleared_at: i64,
+    },
+    Dropped(Novel),
+}
+
 const MAX_UPDATES: usize = 300;
+const UNDO_FOR: Duration = Duration::from_secs(8);
 
 pub struct LnStore {
     path: PathBuf,
     data: Data,
     saving: bool,
     dirty: bool,
+    history_undo: Vec<HistoryEntry>,
+    history_undo_gen: u64,
 }
 
 impl LnStore {
@@ -253,6 +275,8 @@ impl LnStore {
             data,
             saving: false,
             dirty: false,
+            history_undo: vec![],
+            history_undo_gen: 0,
         }
     }
 
@@ -296,6 +320,7 @@ impl LnStore {
                 novel.bookmarks = std::mem::take(&mut old.bookmarks);
                 novel.chapter_progress = std::mem::take(&mut old.chapter_progress);
                 novel.progress = old.progress.take();
+                novel.history_cleared_at = old.history_cleared_at;
                 if novel.chapters.is_empty() {
                     novel.chapters = std::mem::take(&mut old.chapters);
                 }
@@ -310,7 +335,11 @@ impl LnStore {
     /// Changes a stored novel. Nothing happens for one that isn't stored.
     pub fn edit(&mut self, source: &str, path: &str, cx: &mut Context<Self>, f: impl FnOnce(&mut Novel)) {
         if let Some(n) = self.data.novels.iter_mut().find(|n| n.source == source && n.path == path) {
+            let before_progress = n.progress.clone();
             f(n);
+            if n.progress.is_some() && n.progress != before_progress {
+                self.history_undo.clear();
+            }
             self.data.novels.retain(Novel::kept);
             self.save_soon(cx);
             cx.notify();
@@ -322,6 +351,64 @@ impl LnStore {
             n.in_library = on;
             n.added_at = if on { now_ms() } else { 0 };
         });
+    }
+
+    pub fn history_undo(&self) -> &[HistoryEntry] {
+        &self.history_undo
+    }
+
+    pub fn remove_from_history(&mut self, source: &str, path: &str, cx: &mut Context<Self>) {
+        let at = now_ms();
+        if let Some(entry) = clear_progress_for(&mut self.data.novels, source, path, at) {
+            self.data.novels.retain(Novel::kept);
+            self.history_undo.push(entry);
+            self.save_soon(cx);
+            cx.notify();
+            self.schedule_history_undo_dismiss(cx);
+        }
+    }
+
+    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        let at = now_ms();
+        let cleared = clear_all_progress(&mut self.data.novels, at);
+        if !cleared.is_empty() {
+            self.data.novels.retain(Novel::kept);
+            self.history_undo.extend(cleared);
+            self.save_soon(cx);
+            cx.notify();
+            self.schedule_history_undo_dismiss(cx);
+        }
+    }
+
+    pub fn undo_history(&mut self, cx: &mut Context<Self>) {
+        if self.history_undo.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.history_undo);
+        restore_progress_entries(&mut self.data.novels, saved);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_history_undo(&mut self, cx: &mut Context<Self>) {
+        if !self.history_undo.is_empty() {
+            self.history_undo.clear();
+            cx.notify();
+        }
+    }
+
+    fn schedule_history_undo_dismiss(&mut self, cx: &mut Context<Self>) {
+        self.history_undo_gen = self.history_undo_gen.wrapping_add(1);
+        let stamp = self.history_undo_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.history_undo_gen == stamp {
+                    s.dismiss_history_undo(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Notes chapters the library hasn't seen. Returns how many were new.
@@ -394,6 +481,74 @@ impl LnStore {
     }
 }
 
+pub(crate) fn clear_progress_for(novels: &mut [Novel], source: &str, path: &str, at: i64) -> Option<HistoryEntry> {
+    let n = novels.iter_mut().find(|n| n.source == source && n.path == path)?;
+    let progress = n.progress.clone()?;
+    let snapshot = n.clone();
+    let prev_cleared_at = n.history_cleared_at;
+    let chapter_progress = n.chapter_progress.clone();
+    n.clear_progress();
+    n.history_cleared_at = n.history_cleared_at.max(at);
+    Some(if n.kept() {
+        HistoryEntry::Kept { source: n.source.clone(), path: n.path.clone(), progress, chapter_progress, prev_cleared_at }
+    } else {
+        HistoryEntry::Dropped(snapshot)
+    })
+}
+
+pub(crate) fn clear_all_progress(novels: &mut [Novel], at: i64) -> Vec<HistoryEntry> {
+    novels
+        .iter_mut()
+        .filter_map(|n| {
+            let progress = n.progress.clone()?;
+            let snapshot = n.clone();
+            let prev_cleared_at = n.history_cleared_at;
+            let chapter_progress = n.chapter_progress.clone();
+            n.clear_progress();
+            n.history_cleared_at = n.history_cleared_at.max(at);
+            Some(if n.kept() {
+                HistoryEntry::Kept { source: n.source.clone(), path: n.path.clone(), progress, chapter_progress, prev_cleared_at }
+            } else {
+                HistoryEntry::Dropped(snapshot)
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn restore_progress_entries(novels: &mut Vec<Novel>, saved: Vec<HistoryEntry>) {
+    for entry in saved {
+        match entry {
+            HistoryEntry::Kept { source, path, progress, chapter_progress, prev_cleared_at } => {
+                if let Some(n) = novels.iter_mut().find(|n| n.source == source && n.path == path)
+                    && n.progress.as_ref().is_none_or(|p| progress.at > p.at)
+                {
+                    n.progress = Some(progress);
+                    for (ch, sc) in chapter_progress {
+                        n.chapter_progress.entry(ch).or_insert(sc);
+                    }
+                    n.history_cleared_at = prev_cleared_at;
+                }
+            }
+            HistoryEntry::Dropped(old) => {
+                match novels.iter_mut().find(|n| n.source == old.source && n.path == old.path) {
+                    Some(n) => {
+                        if let Some(p) = old.progress
+                            && n.progress.as_ref().is_none_or(|cur| p.at > cur.at)
+                        {
+                            n.progress = Some(p);
+                            for (ch, sc) in old.chapter_progress {
+                                n.chapter_progress.entry(ch).or_insert(sc);
+                            }
+                            n.history_cleared_at = old.history_cleared_at;
+                        }
+                    }
+                    None => novels.push(old),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +614,21 @@ mod tests {
         // Caught up, so nothing to resume
         n.mark(&["c3".into()], true);
         assert_eq!(n.resume_at(), None);
+    }
+
+    #[test]
+    fn clear_and_undo_history() {
+        let mut n = novel(&["c1", "c2"]);
+        n.in_library = true;
+        n.set_progress(Progress { chapter: "c1".into(), name: "c1".into(), scroll: 0.3, at: 100 });
+        let mut list = vec![n];
+        let entry = clear_progress_for(&mut list, "s", "/n", 200).unwrap();
+        assert!(list[0].progress.is_none());
+        assert!(list[0].chapter_progress.is_empty());
+        assert_eq!(list[0].history_cleared_at, 200);
+        restore_progress_entries(&mut list, vec![entry]);
+        assert_eq!(list[0].progress.as_ref().unwrap().chapter, "c1");
+        assert_eq!(list[0].chapter_progress.get("c1"), Some(&0.3));
+        assert_eq!(list[0].history_cleared_at, 0);
     }
 }

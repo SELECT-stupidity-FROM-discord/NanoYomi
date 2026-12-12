@@ -6,13 +6,15 @@ use super::{OpenNovel, ReadChapter, cover_fetch};
 use crate::catalog::small_button;
 use crate::covers::{CARD_H, CARD_W, Covers, cover, grid};
 use crate::images::ImageCache;
-use crate::library::{card_cover, day_label};
+use crate::library::{card_cover, day_label, page_shelf, shelf_arrow};
 use crate::segmented::Segmented;
 use crate::store::{ago, now_ms};
 use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, heading, pill, u};
 use gpui::{
-    AnimationExt, AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Render, RenderImage,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, list, prelude::FluentBuilder, relative, rgb, uniform_list,
+    AnimationExt, AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment,
+    ListState, ParentElement, Render, RenderImage, ScrollHandle, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, Window, div, list, prelude::FluentBuilder, relative, rgb,
+    uniform_list,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use std::sync::Arc;
 const PAD: f32 = 40.;
 const GAP: f32 = 20.;
 const HISTORY_GAP: f32 = 24.;
+const CONTINUE_READING_SIZE: usize = 12;
 
 pub struct GoBrowse;
 
@@ -108,6 +111,7 @@ pub struct Library {
     page: Page,
     page_seen: Option<Page>,
     list: ListState,
+    history_grid: UniformListScrollHandle,
     /// The list caches row heights, so re-measure after a zoom change.
     zoom_seen: f32,
     items: Vec<Item>,
@@ -118,6 +122,10 @@ pub struct Library {
     /// Indexes into `rows` after the filter and sort.
     shown: Vec<usize>,
     shelf: Vec<Row>,
+    shelf_scroll: ScrollHandle,
+    shelf_anim: Option<Task<()>>,
+    shelf_shape: (bool, bool),
+    undo_count: usize,
     history: Vec<Row>,
     drops: Vec<Drop>,
     drop_w: f32,
@@ -145,6 +153,43 @@ impl EventEmitter<OpenNovel> for Library {}
 impl EventEmitter<ReadChapter> for Library {}
 impl EventEmitter<GoBrowse> for Library {}
 
+fn history_undo_banner(id_prefix: &'static str, store: Entity<LnStore>, count: usize) -> AnyElement {
+    let message = if count == 1 { "Removed 1 novel from history.".into() } else { format!("Cleared {count} novels from history.") };
+    let undo_store = store.clone();
+    div()
+        .px(u(14.))
+        .py(u(10.))
+        .rounded(u(10.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(SURFACE))
+        .flex()
+        .items_center()
+        .gap(u(12.))
+        .child(div().flex_1().min_w_0().text_size(u(13.)).text_color(rgb(BODY)).child(message))
+        .child(small_button(format!("{id_prefix}-undo"), "Undo", true).on_click(move |_, _, cx| {
+            undo_store.update(cx, |s, cx| s.undo_history(cx));
+        }))
+        .child(
+            div()
+                .id(format!("{id_prefix}-dismiss"))
+                .flex_none()
+                .size(u(24.))
+                .rounded(u(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(rgb(MUTED))
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+                .child(gpui::svg().path("icons/win-close.svg").size(u(12.)))
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.dismiss_history_undo(cx));
+                }),
+        )
+        .into_any_element()
+}
+
 impl Library {
     pub fn new(store: Entity<LnStore>, plugins: Entity<Plugins>, cache: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&store, |this, _, cx| {
@@ -159,6 +204,7 @@ impl Library {
             page: Page::Library,
             page_seen: None,
             list: ListState::new(0, ListAlignment::Top, u(800.)),
+            history_grid: UniformListScrollHandle::new(),
             zoom_seen: 0.,
             items: vec![],
             cols: 1,
@@ -167,6 +213,10 @@ impl Library {
             rows: vec![],
             shown: vec![],
             shelf: vec![],
+            shelf_scroll: ScrollHandle::new(),
+            shelf_anim: None,
+            shelf_shape: (false, false),
+            undo_count: 0,
             history: vec![],
             drops: vec![],
             drop_w: 0.,
@@ -257,6 +307,12 @@ impl Library {
         }
     }
 
+    fn page_continue_read(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if let Some(slide) = page_shelf(self.shelf_scroll.clone(), dir, cx) {
+            self.shelf_anim = Some(slide);
+        }
+    }
+
     fn section_title(text: &'static str) -> impl IntoElement {
         div().font_family(crate::fonts::mono()).text_size(u(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(MUTED)).child(text)
     }
@@ -341,14 +397,15 @@ impl Library {
             .shelf
             .clone()
             .into_iter()
-            .take(n)
+            .take(CONTINUE_READING_SIZE)
             .enumerate()
             .map(|(ix, r)| {
                 let image = self.image(&r.source, &r.cover, cx);
                 let Some((_, chapter, scroll, at)) = r.last.clone() else { return div().into_any_element() };
-                let (open, go) = (r.clone(), r.clone());
+                let (open, go, rm_source, rm_path) = (r.clone(), r.clone(), r.source.clone(), r.path.clone());
                 div()
                     .id(("ln-shelf", ix))
+                    .group("ln-shelf-card")
                     .w(u(w))
                     .flex_none()
                     .flex()
@@ -375,22 +432,36 @@ impl Library {
                             .gap(u(5.))
                             .child(
                                 div()
-                                    .id(("ln-shelf-title", ix))
-                                    .self_start()
-                                    .max_w_full()
-                                    .text_size(u(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(r.name.clone())
-                                    .on_click({
-                                        let r = r.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open(r.source.clone(), r.path.clone(), cx);
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(6.))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            div()
+                                                .id(("ln-shelf-title", ix))
+                                                .self_start()
+                                                .max_w_full()
+                                                .text_size(u(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(r.name.clone())
+                                                .on_click({
+                                                    let r = r.clone();
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.open(r.source.clone(), r.path.clone(), cx);
+                                                        cx.stop_propagation();
+                                                    })
+                                                }),
+                                        ),
+                                    )
+                                    .child(
+                                        crate::remove_history_button(("ln-shelf-rm", ix), "ln-shelf-card", false).on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                        })
-                                    }),
+                                            this.store.update(cx, |s, cx| s.remove_from_history(&rm_source, &rm_path, cx));
+                                        })),
+                                    ),
                             )
-                            .child(div().text_size(u(13.)).text_color(rgb(MUTED)).truncate().child(chapter))
+                            .child(div().text_size(u(13.)).text_color(rgb(MUTED)).truncate().child(format!("{chapter} · {}%", (scroll.clamp(0., 1.) * 100.).round() as u32)))
                             .child(div().flex_1())
                             .child(div().h(u(3.)).rounded(u(2.)).bg(rgb(LINE)).child(div().h_full().rounded(u(2.)).w(relative(scroll.clamp(0., 1.))).bg(rgb(ACCENT))))
                             .child(
@@ -409,14 +480,48 @@ impl Library {
                     .into_any_element()
             })
             .collect();
+        let undo_count = self.undo_count;
         div()
+            .w_full()
             .px(u(PAD))
             .pt(u(30.))
             .flex()
             .flex_col()
             .gap(u(14.))
-            .child(Self::section_title("CONTINUE READING"))
-            .child(div().flex().gap(u(14.)).children(cards))
+            .when(!cards.is_empty(), |d| {
+                d.child(Self::section_title("CONTINUE READING")).child(
+                    div()
+                        .w_full()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .group("ln-continue-reading")
+                        .child(
+                            div()
+                                .id("ln-continue-reading-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .gap(u(14.))
+                                .pb(u(6.))
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&self.shelf_scroll)
+                                .children(cards),
+                        )
+                        .child(shelf_arrow("ln-continue-reading-prev", "‹", true, "ln-continue-reading", cx.listener(|this, _, _, cx| {
+                            this.page_continue_read(-1, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        })))
+                        .child(shelf_arrow("ln-continue-reading-next", "›", false, "ln-continue-reading", cx.listener(|this, _, _, cx| {
+                            this.page_continue_read(1, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }))),
+                )
+            })
+            .when(undo_count > 0, |d| d.child(history_undo_banner("ln-shelf", self.store.clone(), undo_count)))
             .into_any_element()
     }
 
@@ -705,11 +810,28 @@ impl Library {
     fn history_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.history.len();
         let cols = self.cols;
+        let undo_count = self.undo_count;
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(div().px(u(PAD)).pt(u(28.)).pb(u(12.)).child(heading("History", format!("{count} novels"))))
+            .child(
+                div()
+                    .px(u(PAD))
+                    .pt(u(28.))
+                    .pb(u(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(u(16.))
+                    .child(heading("History", format!("{count} novels")))
+                    .when(count > 0, |d| {
+                        d.child(small_button("ln-clear-history", "Clear all", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |s, cx| s.clear_history(cx));
+                        })))
+                    }),
+            )
+            .when(undo_count > 0, |d| d.child(div().px(u(PAD)).mb(u(8.)).child(history_undo_banner("ln-hist", self.store.clone(), undo_count))))
             .children((count == 0).then(|| div().px(u(PAD)).pt(u(20.)).text_color(rgb(MUTED)).child("Nothing read yet.")))
             .child(
                 uniform_list(
@@ -725,6 +847,7 @@ impl Library {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.history_grid)
                 .flex_1(),
             )
             .into_any_element()
@@ -735,15 +858,25 @@ impl Library {
         let image = self.image(&r.source, &r.cover, cx);
         let Some((_, chapter, scroll, at)) = r.last.clone() else { return div().into_any_element() };
         let w = self.card_w;
-        let (title, go) = (r.clone(), r.clone());
+        let (title, go, rm_source, rm_path) = (r.clone(), r.clone(), r.source.clone(), r.path.clone());
         div()
             .id(("ln-history", i))
+            .group("ln-history-card")
             .w(u(w))
             .flex()
             .flex_col()
             .gap(u(4.))
             .cursor_pointer()
-            .child(div().mb(u(4.)).child(cover(image, &r.name, w, w * CARD_H / CARD_W, 0)))
+            .child(
+                div()
+                    .relative()
+                    .mb(u(4.))
+                    .child(cover(image, &r.name, w, w * CARD_H / CARD_W, 0))
+                    .child(crate::remove_history_button(("ln-history-rm", i), "ln-history-card", true).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.store.update(cx, |s, cx| s.remove_from_history(&rm_source, &rm_path, cx));
+                    }))),
+            )
             .child(
                 div()
                     .id(("ln-history-title", i))
@@ -759,7 +892,7 @@ impl Library {
                     })),
             )
             .child(div().text_size(u(13.)).text_color(rgb(0xC9C1B3)).truncate().child(chapter))
-            .child(div().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(format!("{}% · {}", (scroll * 100.).round() as u32, ago(at, now))))
+            .child(div().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(format!("{}% · {}", (scroll.clamp(0., 1.) * 100.).round() as u32, ago(at, now))))
             .on_click(cx.listener(move |this, _, _, cx| this.resume(&go, cx)))
             .into_any_element()
     }
@@ -776,15 +909,18 @@ impl Render for Library {
             self.list.remeasure();
         }
         let width = crate::content_width(window);
+        let (was_width, was_cols) = (self.width, self.cols);
         self.width = width;
         (self.cols, self.card_w) = grid(width, PAD, if self.page == Page::History { HISTORY_GAP } else { GAP }, CARD_W);
+        let undo_count = self.store.read(cx).history_undo().len();
+        self.undo_count = undo_count;
         let key = (self.data_gen, self.page, self.filter, self.sort);
         if self.built != Some(key) {
             let store = self.store.read(cx);
             self.rows = store.library().into_iter().map(Self::row_of).collect();
             self.unread_total = self.rows.iter().map(|r| r.unread).sum();
             self.history = store.history().into_iter().map(Self::row_of).collect();
-            self.shelf = self.history.iter().take(3).cloned().collect();
+            self.shelf = self.history.iter().take(CONTINUE_READING_SIZE).cloned().collect();
             let mut shown: Vec<usize> = (0..self.rows.len())
                 .filter(|&i| match self.filter {
                     Filter::All => true,
@@ -849,7 +985,12 @@ impl Render for Library {
                 start = end;
             }
         } else {
-            if !self.shelf.is_empty() {
+            let shape = (!self.shelf.is_empty(), undo_count > 0);
+            if self.shelf_shape != shape {
+                self.shelf_shape = shape;
+                self.list.remeasure();
+            }
+            if shape.0 || shape.1 {
                 items.push(Item::Shelf);
             }
             if self.rows.is_empty() {
@@ -874,12 +1015,22 @@ impl Render for Library {
         if self.relayout || items.len() != old {
             self.relayout = false;
             let keep = items.iter().position(|i| matches!(i, Item::Controls)).map_or(0, |c| c + 1);
+            let top = self.list.logical_scroll_top();
             if keep == self.kept && keep <= old {
                 self.list.splice(keep..old, items.len() - keep);
             } else {
                 self.list.reset(items.len());
             }
             self.kept = keep;
+            // Stay on the same novel after a resize.
+            if was_width != width && was_width > 0. {
+                let mut item_ix = top.item_ix;
+                if self.page == Page::Library && !self.as_list && item_ix > keep {
+                    item_ix = keep + (item_ix - keep) * was_cols / self.cols;
+                }
+                item_ix = item_ix.min(items.len().saturating_sub(1));
+                self.list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: top.offset_in_item });
+            }
         }
         self.items = items;
 
