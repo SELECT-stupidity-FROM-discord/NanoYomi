@@ -42,6 +42,10 @@ impl Ext {
     pub fn orphan(pkg: &str, name: &str, version: &str, langs: Vec<String>, icon_url: String) -> Ext {
         Ext { pkg: pkg.into(), name: name.into(), version: version.into(), langs, nsfw: false, mixed: false, source_ids: vec![], sites: vec![], site: None, icon_url, jar_url: String::new(), key: String::new() }
     }
+
+    pub fn is_update_over(&self, have: &str) -> bool {
+        !self.key.is_empty() && self.version != have
+    }
 }
 
 impl Ext {
@@ -428,6 +432,13 @@ mod tests {
         save_index(&repo().url, &list[..1]);
         assert_eq!(load_index(&repo().url, &repo().key).len(), 1, "a new list replaces the old one");
         assert!(load_index(&repo().url, &"cd".repeat(32)).is_empty(), "a list saved under another key isn't trusted");
+    }
+
+    #[test]
+    fn only_a_listed_extension_with_another_version_is_an_update() {
+        assert!(ext(1).is_update_over("1.4.1"));
+        assert!(!ext(1).is_update_over("1.4.2"));
+        assert!(!Ext::orphan("p", "n", "1", vec![], String::new()).is_update_over("0.9"));
     }
 
     #[test]

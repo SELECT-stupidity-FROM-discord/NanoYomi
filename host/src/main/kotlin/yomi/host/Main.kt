@@ -159,6 +159,23 @@ class Host {
                     put("chapters", JsonArray(u.chapters.map { it.toJson() }))
                 }
             }
+            // The series' page on the site. Extensions that keep only an id in the url build the link here.
+            "mangaUrl" -> {
+                val src = source() as? HttpSource ?: throw IllegalArgumentException("not an HttpSource")
+                val manga = mangaFrom(req["manga"]!!.jsonObject)
+                // Throwable, since one built against an API where this had a default throws AbstractMethodError.
+                val url = runCatching { src.getMangaUrl(manga) }.getOrNull()
+                    ?: if (manga.url.startsWith("http")) manga.url else src.baseUrl.trimEnd('/') + "/" + manga.url.trimStart('/')
+                JsonPrimitive(url)
+            }
+            // The chapter's page on the site, for its comments. Built the same way as "mangaUrl".
+            "chapterUrl" -> {
+                val src = source() as? HttpSource ?: throw IllegalArgumentException("not an HttpSource")
+                val chapter = chapterFrom(req["chapter"]!!.jsonObject)
+                val url = runCatching { src.getChapterUrl(chapter) }.getOrNull()
+                    ?: if (chapter.url.startsWith("http")) chapter.url else src.baseUrl.trimEnd('/') + "/" + chapter.url.trimStart('/')
+                JsonPrimitive(url)
+            }
             "pages" -> JsonArray(source().getPageList(chapterFrom(req["chapter"]!!.jsonObject)).map { it.toJson() })
             // Downloads through the source's client so its interceptors (decryption, auth) run, then replies with the file path.
             "download" -> {

@@ -1,13 +1,73 @@
 use crate::catalog::small_button;
 use crate::input::{InputEvent, TextInput};
 use crate::store::{Store, SyncStatus};
-use crate::{FAINT, HOVER, LINE, MUTED, RULE, TEXT, ACCENT_TEXT, fonts, heading, u};
+use crate::{ACCENT_TEXT, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, fonts, heading, u};
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb, uniform_list,
+    Animation, AnimationExt, AppContext, Context, DragMoveEvent, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb,
+    uniform_list,
 };
+use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::cell::Cell;
 
 const PAD: f32 = 40.;
+const ROW_H: f32 = 52.;
+const SLIDE_MS: u64 = 220;
+
+struct DraggedCategory(i64);
+
+struct CategoryDragPreview(SharedString, Rc<Cell<f32>>);
+
+impl Render for CategoryDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let w = self.1.get();
+        div()
+            .w(if w > 0. { gpui::px(w) } else { u(480.) })
+            .h(u(ROW_H))
+            .px(u(12.))
+            .flex()
+            .items_center()
+            .rounded(u(10.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_lg()
+            .font_family(fonts::sans())
+            .text_size(u(14.))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+            .with_animation(
+                "category-lift",
+                Animation::new(Duration::from_millis(140)).with_easing(gpui::ease_out_quint()),
+                |d, t| d.opacity(0.6 + 0.4 * t),
+            )
+    }
+}
+
+struct CatDrag {
+    from: usize,
+    over: usize,
+    slots: Vec<(f32, f32)>,
+    since: Instant,
+}
+
+/// Where every row should sit, in rows from its resting place, while `from` is held over `over`.
+fn slide_targets(n: usize, from: usize, over: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            if i == from {
+                over as f32 - from as f32 // the open slot travels with the pointer
+            } else if from < over && i > from && i <= over {
+                -1.
+            } else if from > over && i >= over && i < from {
+                1.
+            } else {
+                0.
+            }
+        })
+        .collect()
+}
 
 pub struct Settings {
     store: Entity<Store>,
@@ -33,6 +93,10 @@ pub struct Settings {
     font_search: Entity<TextInput>,
     downloading: Vec<&'static str>,
     font_failed: Option<(&'static str, String)>,
+    cat_drag: Option<CatDrag>,
+    /// Used for animating category sliding.
+    cat_moves: usize,
+    cat_w: Rc<Cell<f32>>,
 }
 
 impl Settings {
@@ -73,7 +137,7 @@ impl Settings {
         }
         let font_search = plain("Search Google Fonts", "", cx);
         cx.observe(&font_search, |this, _, cx| this.filter_fonts(cx)).detach();
-        Settings { store, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None }
+        Settings { store, covers_cleared: false, pages_cleared: false, sync_host, sync_key, solver, new_category, signing_in: None, track_note: String::new(), login_open: None, login_user, login_pass, backup_note: String::new(), font_open: None, font_files: vec![], font_matches: vec![], font_search, downloading: vec![], font_failed: None, cat_drag: None, cat_moves: 0, cat_w: Default::default(), }
     }
 
     fn add_category(&mut self, cx: &mut Context<Self>) {
@@ -84,6 +148,26 @@ impl Settings {
             cx.notify();
         });
         crate::sync::run(self.store.clone(), cx);
+    }
+
+    fn drag_category_to(&mut self, from: usize, over: usize, n: usize, cx: &mut Context<Self>) {
+        let target = slide_targets(n, from, over);
+        let drag = self.cat_drag.get_or_insert_with(||
+            CatDrag { from, over: from, slots: vec![(0., 0.); n], since: Instant::now() }
+        );
+        if drag.from == from && drag.over == over && drag.slots.len() == n {
+            return;
+        }
+
+        let t = (drag.since.elapsed().as_millis() as f32 / SLIDE_MS as f32).min(1.);
+        let eased = gpui::ease_out_quint()(t);
+        let now: Vec<f32> = (0..n).map(|i| drag.slots.get(i).map_or(0., |&(a, b)| a + (b - a) * eased)).collect();
+        drag.slots = now.into_iter().zip(target).collect();
+        drag.from = from;
+        drag.over = over;
+        drag.since = Instant::now();
+        self.cat_moves += 1;
+        cx.notify();
     }
 
     /// Sends what's typed in the sign-in form to Kitsu or MangaUpdates.
@@ -260,6 +344,10 @@ impl Settings {
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.cat_drag.is_some() && !cx.has_active_drag() {
+            self.cat_drag = None;
+        }
+
         let clear = small_button("covers-clear", if self.covers_cleared { "Cleared" } else { "Clear" }, false).on_click(cx.listener(|this, _, _, cx| {
             crate::covers::clear_cache();
             this.covers_cleared = true;
@@ -322,27 +410,87 @@ impl Render for Settings {
             )
             .child(div().flex_none().flex().gap(u(6.)).children(caps))
             .child(clear_pages);
+
         let categories = self.store.read(cx).categories();
-        let category_rows = categories.into_iter().map(|c| {
-            let order = c.order;
-            div()
-                .py(u(10.))
+        let category_ids: Vec<i64> = categories.iter().map(|c| c.id).collect();
+        let slots: Vec<(f32, f32)> = self.cat_drag.as_ref().map(|d| d.slots.clone()).unwrap_or_default();
+        let held = self.cat_drag.as_ref().map(|d| d.from);
+        let moves = self.cat_moves;
+        let preview_w = self.cat_w.clone();
+
+        let category_rows = categories.into_iter().enumerate().map(|(i, c)| {
+            let id = c.id;
+            let name: SharedString = c.name.clone().into();
+            let (a, b) = slots.get(i).copied().unwrap_or((0., 0.));
+            let (preview_name, preview_w) = (name.clone(), preview_w.clone());
+
+            let row = div()
+                .id(("category-row", id as usize))
+                .size_full()
                 .flex()
                 .items_center()
                 .gap_4()
                 .border_b_1()
                 .border_color(rgb(RULE))
-                .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
-                .child(small_button(("delete-category", order as usize), "Delete", false).on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| s.remove_category(order, cx));
-                    crate::sync::run(this.store.clone(), cx);
-                })))
+                .cursor(gpui::CursorStyle::OpenHand)
+                // The slot the held row came from stays open and faint
+                .when(held == Some(i), |d| d.opacity(0.3))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(
+                    small_button(("delete-category", id as usize), "Delete", false).on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| s.remove_category(id, cx));
+                        crate::sync::run(this.store.clone(), cx);
+                    })),
+                )
+                .on_drag(DraggedCategory(id), move |_, _, _, cx| {
+                    cx.new(|_| CategoryDragPreview(preview_name.clone(), preview_w.clone()))
+                });
+
+            // Slides from where the row was to where it's going. A new id each move restarts it.
+            div()
+                .relative()
+                .w_full()
+                .h(u(ROW_H))
+                .child(row)
+                .with_animation(
+                    SharedString::from(format!("cat-slide-{i}-{moves}")),
+                    Animation::new(Duration::from_millis(SLIDE_MS)).with_easing(gpui::ease_out_quint()),
+                    move |d, t| d.top(u((a + (b - a) * t) * ROW_H)),
+                )
         });
+
+        let (drag_ids, drop_ids) = (category_ids.clone(), category_ids);
+        let list = div()
+            .w_full()
+            .relative()
+            // The pointer's Y picks the slot, and the rows slide to open it
+            .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedCategory>, _, cx| {
+                this.cat_w.set(f32::from(ev.bounds.size.width));
+                let n = drag_ids.len();
+                let Some(from) = drag_ids.iter().position(|id| *id == ev.drag(cx).0) else { return };
+                let over = if ev.bounds.contains(&ev.event.position) {
+                    let row = f32::from(ev.event.position.y - ev.bounds.origin.y) / f32::from(u(ROW_H));
+                    (row.floor().max(0.) as usize).min(n - 1)
+                } else {
+                    from // outside the list nothing would drop, so show nothing moving
+                };
+                this.drag_category_to(from, over, n, cx);
+            }))
+            .on_drop(cx.listener(move |this, from: &DraggedCategory, _, cx| {
+                let over = this.cat_drag.take().map(|d| d.over);
+                this.cat_moves += 1;
+                if let Some(to) = over.and_then(|i| drop_ids.get(i).copied()).filter(|to| *to != from.0) {
+                    // The rows already sit in their new places, so the reorder lands without a jump
+                    this.store.update(cx, |s, cx| s.reorder_category(from.0, to, cx));
+                    crate::sync::run(this.store.clone(), cx);
+                }
+                cx.notify();
+            }))
+            .children(category_rows);
+
         let categories = div()
             .w_full()
-            .border_t_1()
-            .border_color(rgb(RULE))
-            .children(category_rows)
+            .child(div().w_full().border_t_1().border_color(rgb(RULE)).child(list))
             .child(
                 div()
                     .py(u(12.))
@@ -460,12 +608,12 @@ impl Render for Settings {
         let category_rows: Vec<_> = cat_list
             .iter()
             .map(|c| {
-                let (order, on, store) = (c.order, marked.contains(&c.order), self.store.clone());
-                small_button(("nsfw-category", order as usize), c.name.clone(), on).when(on, |d| d.border_color(rgb(crate::ACCENT))).on_click(move |_, _, cx| {
+                let (id, on, store) = (c.id, marked.contains(&c.id), self.store.clone());
+                small_button(("nsfw-category", id as usize), c.name.clone(), on).when(on, |d| d.border_color(rgb(crate::ACCENT))).on_click(move |_, _, cx| {
                     store.update(cx, |s, cx| {
-                        s.edit_prefs(cx, |p| match p.nsfw_categories.iter().position(|o| *o == order) {
+                        s.edit_prefs(cx, |p| match p.nsfw_categories.iter().position(|o| *o == id) {
                             Some(i) => _ = p.nsfw_categories.remove(i),
-                            None => p.nsfw_categories.push(order),
+                            None => p.nsfw_categories.push(id),
                         })
                     })
                 })
