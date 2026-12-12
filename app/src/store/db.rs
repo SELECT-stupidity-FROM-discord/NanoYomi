@@ -250,6 +250,9 @@ fn settings(d: &Data) -> Settings {
     if !p.nsfw_categories.is_empty() {
         list("nsfw_categories", "", p.nsfw_categories.iter().map(|c| int(*c)).collect());
     }
+    if !d.deleted_category_uids.is_empty() {
+        list("deleted_category_uids", "", d.deleted_category_uids.iter().map(|u| int(*u)).collect());
+    }
     for (key, map) in [("languages", &d.languages), ("sites", &d.sites)] {
         for (name, values) in map {
             list(key, name, strings(values));
@@ -336,6 +339,11 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
             "nsfw_categories" => {
                 if let Sql::Integer(c) = value {
                     d.prefs.nsfw_categories.push(c);
+                }
+            }
+            "deleted_category_uids" => {
+                if let Sql::Integer(u) = value {
+                    d.deleted_category_uids.push(u);
                 }
             }
             "languages" | "sites" => {
@@ -919,6 +927,7 @@ mod tests {
             categories: vec![Category { id: 2, name: "Reading".into(), order: 1, flags: 2, uid: 3, version: 4 }],
             categories_changed: true,
             deleted_categories: vec!["Old".into(), "Older".into()],
+            deleted_category_uids: vec![7, 8],
             trackers: [(1, Login { access: "a".into(), refresh: "r".into(), expires: 16, user: "u".into(), user_id: 17, score_format: "POINT_100".into() })].into(),
         }
     }
@@ -1035,6 +1044,7 @@ mod tests {
         }
         // Settings added since the file was written
         expected.prefs.pinned.clear();
+        expected.deleted_category_uids.clear();
         expected.prefs.double_page = false;
         expected.prefs.page_gap = 0;
         (expected.prefs.migrate_skip_chapters, expected.prefs.migrate_skip_categories, expected.prefs.migrate_delete_downloads) = (false, false, false);

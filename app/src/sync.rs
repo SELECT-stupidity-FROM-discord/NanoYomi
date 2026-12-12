@@ -802,6 +802,14 @@ fn gzip(b: &[u8]) -> Result<Vec<u8>, String> {
     gz.finish().map_err(|e| e.to_string())
 }
 
+/// A merge and what it marks as sent.
+struct Upload {
+    body: Msg,
+    sent: Vec<Sent>,
+    categories: Vec<Category>,
+    deleted: Vec<i64>,
+}
+
 struct Reply {
     mangas: Vec<Msg>,
     categories: Vec<crate::store::Category>,
@@ -841,10 +849,10 @@ fn snapshot(cfg: &Config, cursor: i64) -> Result<Option<Reply>, String> {
     decode(bytes, cursor, false).map(Some)
 }
 
-fn merge(cfg: &Config, body: &Msg, full: bool) -> Result<Reply, String> {
+fn merge(cfg: &Config, body: &Msg, full: bool, deleted: &[i64]) -> Result<Reply, String> {
     let gz = gzip(&body.encode())?;
     let host = cfg.host.trim().trim_end_matches('/');
-    let mut res = ureq::post(format!("{host}/api/sync/v2/merge"))
+    let mut req = ureq::post(format!("{host}/api/sync/v2/merge"))
         .header("X-API-Token", cfg.key.trim())
         .header("X-Device-ID", &cfg.device_id)
         .header("X-Device-Name", "Nano")
@@ -853,9 +861,11 @@ fn merge(cfg: &Config, body: &Msg, full: bool) -> Result<Reply, String> {
         // Lets an empty list clear a series' categories.
         .header("X-Sync-Known-Fields", "manga=1-17,19-536870911")
         .header("Content-Type", "application/octet-stream")
-        .header("Content-Encoding", "gzip")
-        .send(&gz[..])
-        .map_err(status_error)?;
+        .header("Content-Encoding", "gzip");
+    if !deleted.is_empty() {
+        req = req.header("X-Sync-Deleted-Categories", deleted.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+    }
+    let mut res = req.send(&gz[..]).map_err(status_error)?;
     let header = |k: &str| res.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
     let cursor = header("X-Sync-Cursor").and_then(|v| v.parse().ok()).ok_or("The server sent no sync cursor")?;
     let full_requested = header("X-Sync-Full-Requested").is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -979,16 +989,16 @@ pub fn run(store: Entity<Store>, cx: &mut App) {
                 let (c, cursor) = (cfg.clone(), cfg.cursor);
                 if let Some(reply) = cx.background_executor().spawn(async move { snapshot(&c, cursor) }).await? {
                     cfg.cursor = reply.cursor;
-                    taken = store.update(cx, |s, cx| s.apply_sync(&reply, reply.cursor, cx));
+                    taken = store.update(cx, |s, cx| s.apply_sync(&reply, reply.cursor, None, cx));
                 }
             }
             if store.read_with(cx, |s, _| s.sync_dirty()) {
-                let (body, sent, categories) = store.read_with(cx, |s, _| s.sync_outgoing());
-                let reply = cx.background_executor().spawn({ let cfg = cfg.clone(); async move { merge(&cfg, &body, false) } }).await?;
+                let Upload { body, sent, categories, deleted } = store.read_with(cx, |s, _| s.sync_outgoing());
+                let reply = cx.background_executor().spawn({ let (cfg, deleted) = (cfg.clone(), deleted.clone()); async move { merge(&cfg, &body, false, &deleted) } }).await?;
                 taken += store.update(cx, |s, cx| {
                     s.mark_synced(sent, cx);
-                    s.take_categories(reply.categories.clone(), categories);
-                    s.apply_sync(&reply, if reply.full_requested { 0 } else { reply.cursor }, cx)
+                    s.categories_sent(&categories, &deleted);
+                    s.apply_sync(&reply, if reply.full_requested { 0 } else { reply.cursor }, Some(&categories), cx)
                 });
             }
             Ok(taken + v1_pass(&store, &mut cfg, cx).await?)
@@ -1230,14 +1240,14 @@ fn v1_merge(series: &[Series], remote: &Msg, now: i64, categories: &[Category]) 
 impl Store {
     fn sync_dirty(&self) -> bool {
         let categories = self.categories();
-        self.categories_changed() || self.all_series().iter().any(|s| dirty(s, &categories))
+        self.categories_changed() || !self.deleted_category_uids().is_empty() || self.all_series().iter().any(|s| dirty(s, &categories))
     }
 
     fn sync_dir(&self) -> PathBuf {
         self.dir().join("sync")
     }
 
-    fn sync_outgoing(&self) -> (Msg, Vec<Sent>, bool) {
+    fn sync_outgoing(&self) -> Upload {
         let (now, dir) = (now_ms(), self.sync_dir());
         let mut body = Msg::default();
         let mut sent = vec![];
@@ -1253,10 +1263,10 @@ impl Store {
         put_sources(&mut body, sources);
         // Category numbers refer to this list.
         let changed = self.categories_changed();
-        for c in self.categories() {
-            body.push(B_CATEGORIES, &category_msg(&c, c.version + changed as i64));
+        for c in &categories {
+            body.push(B_CATEGORIES, &category_msg(c, c.version + changed as i64));
         }
-        (body, sent, changed)
+        Upload { body, sent, categories, deleted: self.deleted_category_uids() }
     }
 
     fn sync_dirty_v1(&self) -> bool {
@@ -1312,8 +1322,11 @@ impl Store {
         });
     }
 
-    fn apply_sync(&mut self, reply: &Reply, cursor: i64, cx: &mut gpui::Context<Self>) -> usize {
-        self.take_categories(reply.categories.clone(), false);
+    fn apply_sync(&mut self, reply: &Reply, cursor: i64, sent: Option<&[Category]>, cx: &mut gpui::Context<Self>) -> usize {
+        // An empty server says nothing about deletions.
+        if reply.cursor != 0 {
+            self.take_categories(reply.categories.clone(), sent);
+        }
         let categories = self.categories();
         let dir = self.sync_dir();
         let mut taken = 0;
@@ -1367,12 +1380,61 @@ mod tests {
         // Only the series changed category
         s.categories = vec![3];
         std::fs::write(dir.join("library.json"), json!({ "series": [s], "categories": cats }).to_string()).unwrap();
-        let (body, _, changed) = Store::load(dir.join("library.json")).sync_outgoing();
+        let store = Store::load(dir.join("library.json"));
+        let body = store.sync_outgoing().body;
         let manga = Msg::parse(body.all(B_MANGA).next().unwrap()).unwrap();
         let sent: Vec<(i64, i64)> = body.all(B_CATEGORIES).filter_map(Msg::parse).map(|c| (c.int(CAT_ORDER), c.int(CAT_VERSION))).collect();
         assert_eq!(manga.ints(M_CATEGORIES), [2]);
-        assert!(!changed);
+        assert!(!store.categories_changed());
         assert_eq!(sent, [(0, 1), (1, 1), (2, 1)], "all of them, at their own versions so the server keeps its copies");
+    }
+
+    #[test]
+    fn a_deleted_category_makes_a_sync_and_goes_up_by_its_uid() {
+        let dir = std::env::temp_dir().join(format!("nano-deleted-category-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("library.json"), json!({ "series": [], "categories": categories()[..1], "deleted_category_uids": [22] }).to_string()).unwrap();
+        let store = Store::load(dir.join("library.json"));
+        assert!(store.sync_dirty());
+        assert_eq!(store.sync_outgoing().deleted, [22]);
+    }
+
+    /// The headers `merge` sends.
+    fn merge_headers(deleted: &[i64]) -> String {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+            let (mut head, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                head.push_str(&line.to_lowercase());
+            }
+            std::io::copy(&mut reader.take(length), &mut std::io::sink()).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nX-Sync-Cursor: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            head
+        });
+        let cfg = Config { host, key: "k".into(), device_id: "d".into(), ..Default::default() };
+        merge(&cfg, &Msg::default(), false, deleted).unwrap();
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn a_merge_names_the_fields_it_knows_and_the_categories_deleted() {
+        let head = merge_headers(&[22, 33]);
+        assert!(head.contains("x-sync-deleted-categories: 22,33\r\n"), "{head}");
+        assert!(head.contains("x-sync-known-fields: manga=1-17,19-536870911\r\n"), "{head}");
+        assert!(!merge_headers(&[]).contains("x-sync-deleted-categories"));
     }
 
     #[test]
