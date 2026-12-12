@@ -7,10 +7,11 @@ use crate::covers::{CARD_W, Covers, grid};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
 use crate::segmented::Segmented;
-use crate::{ACCENT_TEXT, heading, u};
+use crate::{ACCENT_TEXT, MUTED, TEXT, heading, u};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, rgb, uniform_list,
+    Animation, AnimationExt, AnyElement, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, rgb, uniform_list,
 };
 use std::ops::Range;
 
@@ -22,6 +23,8 @@ enum Listing {
 }
 
 pub struct Browse {
+    /// Keeps the scroll position.
+    grid: UniformListScrollHandle,
     plugins: Entity<Plugins>,
     cache: Entity<ImageCache>,
     covers: Covers,
@@ -58,6 +61,7 @@ impl Browse {
             cx.observe(&plugins, |this, _, cx| this.check_source(cx)),
         ];
         let mut this = Browse {
+            grid: UniformListScrollHandle::new(),
             plugins,
             cache,
             covers: Covers::default(),
@@ -95,6 +99,7 @@ impl Browse {
         match first {
             Some(id) => self.select(&id, cx),
             None => {
+                self.forget_search(cx);
                 self.items.clear();
                 cx.notify();
             }
@@ -105,9 +110,14 @@ impl Browse {
         self.source.as_ref().map(|s| s.id.as_str())
     }
 
-    /// Called when the screen is shown, which is when the first page loads.
     pub fn search(&self) -> Entity<TextInput> {
         self.search.clone()
+    }
+
+    /// A search belongs to its source.
+    fn forget_search(&mut self, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.search.update(cx, |s, cx| s.clear(cx));
     }
 
     pub fn activate(&mut self, cx: &mut Context<Self>) {
@@ -119,6 +129,9 @@ impl Browse {
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
         self.active = true;
+        if self.source_id() != Some(id) {
+            self.forget_search(cx);
+        }
         self.source = self.plugins.update(cx, |p, _| p.source(id));
         let listing = if self.listing == Listing::Search && self.query.is_empty() { Listing::Popular } else { self.listing };
         self.show(listing, cx);
@@ -128,6 +141,7 @@ impl Browse {
         self.listing = listing;
         self.generation += 1;
         self.items.clear();
+        self.grid = UniformListScrollHandle::new();
         self.page = 0;
         self.has_next = false;
         self.loading = false;
@@ -208,6 +222,33 @@ impl Render for Browse {
         };
         let at = if self.listing == Listing::Latest { 1 } else { 0 };
         self.switch.set(&["Popular", "Latest"], at);
+        let refresh = self.source.is_some().then(|| {
+            let icon = gpui::svg().path("icons/refresh.svg").size(u(16.)).text_color(rgb(MUTED)).group_hover("ln-browse-refresh", |s| s.text_color(rgb(TEXT)));
+            let icon = if self.loading {
+                icon.with_animation("ln-browse-refresh-spin", Animation::new(std::time::Duration::from_millis(900)).repeat(), |s, t| {
+                    s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::TAU * t)))
+                })
+                .into_any_element()
+            } else {
+                icon.into_any_element()
+            };
+            div()
+                .id("ln-browse-refresh")
+                .group("ln-browse-refresh")
+                .flex_none()
+                .w(u(30.))
+                .h(u(42.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(icon)
+                .tooltip(|_, cx| cx.new(|_| crate::Tip("Refresh".into())).into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.covers = Default::default();
+                    this.show(this.listing, cx);
+                }))
+        });
         let broken = self.failed && self.items.is_empty();
         let empty = self.source.is_some() && !self.loading && !self.failed && self.page > 0 && self.items.is_empty();
         let retry = |cx: &mut Context<Self>| {
@@ -230,10 +271,17 @@ impl Render for Browse {
                     .items_end()
                     .gap_4()
                     .child(div().flex_none().max_w_full().child(heading(&title, note)))
-                    .child(div().ml_auto().flex().gap_2().child(self.switch.render("ln-listing", cx.listener(|this, i: &usize, _, cx| {
-                        this.switch.pick(*i);
-                        this.show(if *i == 1 { Listing::Latest } else { Listing::Popular }, cx);
-                    }))))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .gap_2()
+                            .children(refresh)
+                            .child(self.switch.render("ln-listing", cx.listener(|this, i: &usize, _, cx| {
+                                this.switch.pick(*i);
+                                this.show(if *i == 1 { Listing::Latest } else { Listing::Popular }, cx);
+                            }))),
+                    )
                     .child(div().w(u(300.)).max_w_full().child(self.search.clone())),
             )
             .when(self.failed && !broken, |d| d.child(div().px(u(PAD)).pt(u(16.)).flex().items_center().gap_3().child(div().min_w_0().text_size(u(14.)).text_color(rgb(ACCENT_TEXT)).child(self.status.clone())).child(retry(cx))))
@@ -246,8 +294,8 @@ impl Render for Browse {
                     .justify_center()
                     .gap_2()
                     .pb(u(80.))
-                    .child(div().text_size(u(48.)).text_color(rgb(crate::MUTED)).child("( x_x )"))
-                    .child(div().text_size(u(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(crate::TEXT)).child("The shelf won't open"))
+                    .child(div().text_size(u(48.)).text_color(rgb(MUTED)).child("( x_x )"))
+                    .child(div().text_size(u(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child("The shelf won't open"))
                     .child(div().max_w(u(560.)).text_color(rgb(ACCENT_TEXT)).child(self.status.clone()))
                     .child(div().pt(u(12.)).child(retry(cx)))
                     .into_any_element()
@@ -270,6 +318,7 @@ impl Render for Browse {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.grid)
                 .flex_1()
                 .into_any_element()
             })
