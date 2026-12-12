@@ -210,6 +210,17 @@ pub struct Prefs {
     pub repos: Vec<String>,
     /// Source ids in the order the sidebar shows them.
     pub source_order: Vec<String>,
+    /// Pinned source ids.
+    pub pinned: Vec<String>,
+}
+
+impl Prefs {
+    pub fn toggle_pin(&mut self, id: &str) {
+        match self.pinned.iter().position(|p| p == id) {
+            Some(i) => _ = self.pinned.remove(i),
+            None => self.pinned.push(id.into()),
+        }
+    }
 }
 
 impl Default for Prefs {
@@ -221,6 +232,7 @@ impl Default for Prefs {
             oldest_first: false,
             repos: vec![super::plugins::DEFAULT_REPO.into()],
             source_order: vec![],
+            pinned: vec![],
         }
     }
 }
