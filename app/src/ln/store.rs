@@ -1,13 +1,27 @@
 //! The light novel side's own library, history and updates, kept apart from manga in ln/library.json.
 
-use crate::store::now_ms;
+use crate::store::{Stats, now_ms};
 use gpui::Context;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+mod arc_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer, T: Serialize>(v: &Arc<Vec<T>>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Arc<Vec<T>>, D::Error> {
+        Vec::<T>::deserialize(d).map(Arc::new)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 #[serde(default)]
 pub struct Chapter {
     pub name: String,
@@ -19,7 +33,7 @@ pub struct Chapter {
     pub page: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Progress {
     pub chapter: String,
     pub name: String,
@@ -42,30 +56,134 @@ pub struct Novel {
     pub genres: String,
     pub in_library: bool,
     pub added_at: i64,
-    pub chapters: Vec<Chapter>,
-    /// Chapters finished, by path.
-    pub read: BTreeSet<String>,
+    #[serde(with = "arc_vec")]
+    pub chapters: Arc<Vec<Chapter>>,
+    /// Read or unread marks, by chapter path.
+    pub marks: BTreeMap<String, bool>,
+    /// Old read set, moved into `marks` on load.
+    #[serde(default, skip_serializing)]
+    pub(crate) read: BTreeSet<String>,
+    /// Bookmarked chapters, by path.
+    pub bookmarks: BTreeSet<String>,
+    /// Per-chapter scroll progress (0 to 1), by path.
+    pub chapter_progress: BTreeMap<String, f32>,
     pub progress: Option<Progress>,
 }
 
 impl Novel {
+    /// Upgrades old read data.
+    pub fn migrate_read_marks(&mut self) {
+        if !self.read.is_empty() {
+            for path in std::mem::take(&mut self.read) {
+                self.marks.entry(path).or_insert(true);
+            }
+        }
+        if self.chapter_progress.is_empty()
+            && let Some(p) = &self.progress
+            && p.scroll > 0.
+            && !self.marks.contains_key(&p.chapter)
+        {
+            self.chapter_progress.insert(p.chapter.clone(), p.scroll.clamp(0., 1.));
+        }
+    }
+
+    pub fn is_read(&self, chapter_path: &str) -> bool {
+        self.marks.get(chapter_path) == Some(&true)
+    }
+
+    /// Matches manga's `Series::stats_of`.
+    pub fn stats(&self) -> Stats {
+        let mark = |c: &Chapter| self.marks.get(&c.path).copied();
+        let latest_read = self.chapters.iter().rposition(|c| mark(c) == Some(true));
+        let (mut read_count, mut unread) = (0usize, 0usize);
+        for (i, c) in self.chapters.iter().enumerate() {
+            match mark(c) {
+                Some(true) => read_count += 1,
+                Some(false) => unread += 1,
+                None => unread += latest_read.is_some_and(|r| i > r) as usize,
+            }
+        }
+        let caught_up = (self.progress.is_some() || !self.marks.is_empty()) && !self.chapters.is_empty() && read_count == self.chapters.len();
+        let read_fraction = self.progress.as_ref().filter(|_| !self.chapters.is_empty()).map(|p| {
+            let partial = match self.chapters.iter().position(|c| c.path == p.chapter) {
+                Some(i) if mark(&self.chapters[i]) != Some(true) => p.scroll.clamp(0., 1.),
+                _ => 0.,
+            };
+            ((read_count as f32 + partial) / self.chapters.len() as f32).min(1.)
+        });
+        Stats { unread, caught_up, read_fraction }
+    }
+
     pub fn unread(&self) -> usize {
-        self.chapters.iter().filter(|c| !self.read.contains(&c.path)).count()
+        self.stats().unread
     }
 
-    /// The chapter to open: the one in progress, else the first unread, else the first.
+    /// Marking also drops the saved scroll.
+    pub fn mark(&mut self, paths: &[String], read: bool) {
+        for path in paths {
+            self.marks.insert(path.clone(), read);
+            self.chapter_progress.remove(path);
+        }
+    }
+
+    pub fn toggle_bookmark(&mut self, path: &str) {
+        if !self.bookmarks.remove(path) {
+            self.bookmarks.insert(path.into());
+        }
+    }
+
+    pub fn set_progress(&mut self, mut p: Progress) {
+        p.scroll = p.scroll.clamp(0., 1.);
+        self.chapter_progress.insert(p.chapter.clone(), p.scroll);
+        self.progress = Some(p);
+    }
+
+    pub fn resume_scroll(&self, chapter_path: &str) -> f32 {
+        if self.is_read(chapter_path) {
+            return 0.;
+        }
+        self.chapter_progress.get(chapter_path).copied().filter(|&s| s > 0. && s < 0.95).unwrap_or(0.)
+    }
+
+    /// Where Continue reading lands, or `None`.
+    pub fn resume_at(&self) -> Option<(usize, f32)> {
+        if self.chapters.is_empty() {
+            return None;
+        }
+        let Some(p) = &self.progress else {
+            let i = self.chapters.iter().position(|c| !self.is_read(&c.path)).unwrap_or(0);
+            return Some((i, self.resume_scroll(&self.chapters[i].path)));
+        };
+        let at = self.chapters.iter().position(|c| c.path == p.chapter)?;
+        if !self.is_read(&p.chapter) {
+            return Some((at, self.resume_scroll(&p.chapter)));
+        }
+        self.chapters[at + 1..]
+            .iter()
+            .enumerate()
+            .find(|(_, c)| !self.is_read(&c.path))
+            .map(|(offset, c)| (at + 1 + offset, self.resume_scroll(&c.path)))
+    }
+
+    /// The chapter the novel page's button opens.
     pub fn resume_index(&self) -> usize {
-        let by_progress = self.progress.as_ref().and_then(|p| self.chapters.iter().position(|c| c.path == p.chapter));
-        by_progress.or_else(|| self.chapters.iter().position(|c| !self.read.contains(&c.path))).unwrap_or(0)
+        self.resume_at()
+            .map(|(i, _)| i)
+            .or_else(|| self.chapters.iter().position(|c| !self.is_read(&c.path)))
+            .unwrap_or(0)
     }
 
-    /// Kept while it's in the library or has been read.
-    fn kept(&self) -> bool {
-        self.in_library || self.progress.is_some() || !self.read.is_empty()
+    pub fn last_active(&self) -> i64 {
+        self.progress.as_ref().map_or(self.added_at, |p| p.at.max(self.added_at))
+    }
+
+    /// Whether it's worth saving.
+    pub(crate) fn kept(&self) -> bool {
+        self.in_library || self.progress.is_some() || !self.marks.is_empty() || !self.bookmarks.is_empty()
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Update {
     pub source: String,
     pub path: String,
@@ -75,7 +193,7 @@ pub struct Update {
     pub at: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Prefs {
     pub font_size: f32,
@@ -89,16 +207,23 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { font_size: 19., line_height: 1.7, width: 720., oldest_first: false, repos: vec![super::plugins::DEFAULT_REPO.into()], source_order: vec![] }
+        Prefs {
+            font_size: 19.,
+            line_height: 1.7,
+            width: 720.,
+            oldest_first: false,
+            repos: vec![super::plugins::DEFAULT_REPO.into()],
+            source_order: vec![],
+        }
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
-struct Data {
-    novels: Vec<Novel>,
-    updates: Vec<Update>,
-    prefs: Prefs,
+pub(crate) struct Data {
+    pub(crate) novels: Vec<Novel>,
+    pub(crate) updates: Vec<Update>,
+    pub(crate) prefs: Prefs,
 }
 
 const MAX_UPDATES: usize = 300;
@@ -107,6 +232,7 @@ pub struct LnStore {
     path: PathBuf,
     data: Data,
     saving: bool,
+    dirty: bool,
 }
 
 impl LnStore {
@@ -115,11 +241,19 @@ impl LnStore {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).map_err(|e| eprintln!("{}: {e}", path.display())).ok())
             .unwrap_or_default();
+        for n in &mut data.novels {
+            n.migrate_read_marks();
+        }
         data.novels.retain(Novel::kept);
         if data.prefs.repos.is_empty() {
             data.prefs.repos = Prefs::default().repos;
         }
-        LnStore { path, data, saving: false }
+        LnStore {
+            path,
+            data,
+            saving: false,
+            dirty: false,
+        }
     }
 
     pub fn prefs(&self) -> &Prefs {
@@ -128,7 +262,8 @@ impl LnStore {
 
     pub fn edit_prefs(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Prefs)) {
         f(&mut self.data.prefs);
-        self.changed(cx);
+        self.save_soon(cx);
+        cx.notify();
     }
 
     pub fn get(&self, source: &str, path: &str) -> Option<&Novel> {
@@ -137,7 +272,7 @@ impl LnStore {
 
     pub fn library(&self) -> Vec<&Novel> {
         let mut list: Vec<&Novel> = self.data.novels.iter().filter(|n| n.in_library).collect();
-        list.sort_by_key(|n| std::cmp::Reverse(n.progress.as_ref().map_or(n.added_at, |p| p.at.max(n.added_at))));
+        list.sort_by_key(|n| std::cmp::Reverse(n.last_active()));
         list
     }
 
@@ -151,13 +286,15 @@ impl LnStore {
         &self.data.updates
     }
 
-    /// Saves what the plugin knows about a novel. Your library flag, reads and progress stay.
+    /// Updates details and keeps your reading state.
     pub fn remember(&mut self, mut novel: Novel, cx: &mut Context<Self>) {
         match self.data.novels.iter_mut().find(|n| n.source == novel.source && n.path == novel.path) {
             Some(old) => {
                 novel.in_library = old.in_library;
                 novel.added_at = old.added_at;
-                novel.read = std::mem::take(&mut old.read);
+                novel.marks = std::mem::take(&mut old.marks);
+                novel.bookmarks = std::mem::take(&mut old.bookmarks);
+                novel.chapter_progress = std::mem::take(&mut old.chapter_progress);
                 novel.progress = old.progress.take();
                 if novel.chapters.is_empty() {
                     novel.chapters = std::mem::take(&mut old.chapters);
@@ -166,7 +303,8 @@ impl LnStore {
             }
             None => self.data.novels.push(novel),
         }
-        self.changed(cx);
+        self.save_soon(cx);
+        cx.notify();
     }
 
     /// Changes a stored novel. Nothing happens for one that isn't stored.
@@ -174,7 +312,8 @@ impl LnStore {
         if let Some(n) = self.data.novels.iter_mut().find(|n| n.source == source && n.path == path) {
             f(n);
             self.data.novels.retain(Novel::kept);
-            self.changed(cx);
+            self.save_soon(cx);
+            cx.notify();
         }
     }
 
@@ -192,45 +331,64 @@ impl LnStore {
         let fresh: Vec<Chapter> = chapters.iter().filter(|c| !known.contains(c.path.as_str())).cloned().collect();
         // The first check only learns the list.
         let first = n.chapters.is_empty();
-        n.chapters = chapters;
+        if *n.chapters != chapters {
+            n.chapters = Arc::new(chapters);
+        }
         if !first && n.in_library {
             let (novel, source, path) = (n.name.clone(), n.source.clone(), n.path.clone());
             for c in &fresh {
-                self.data.updates.insert(0, Update { source: source.clone(), path: path.clone(), novel: novel.clone(), chapter: c.name.clone(), chapter_path: c.path.clone(), at: now_ms() });
+                self.data.updates.insert(
+                    0,
+                    Update { source: source.clone(), path: path.clone(), novel: novel.clone(), chapter: c.name.clone(), chapter_path: c.path.clone(), at: now_ms() },
+                );
             }
             self.data.updates.truncate(MAX_UPDATES);
         }
-        self.changed(cx);
+        self.save_soon(cx);
+        cx.notify();
         if first { 0 } else { fresh.len() }
     }
 
     pub fn clear_updates(&mut self, cx: &mut Context<Self>) {
         self.data.updates.clear();
-        self.changed(cx);
+        self.save_soon(cx);
+        cx.notify();
     }
 
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+    /// Batches writes off the main thread.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
         if self.saving {
             return;
         }
         self.saving = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let Ok((path, bytes)) = this.update(cx, |s, _| {
-                s.saving = false;
-                (s.path.clone(), serde_json::to_vec(&s.data).unwrap_or_default())
-            }) else {
-                return;
-            };
-            cx.background_executor()
-                .spawn(async move {
-                    let tmp = path.with_extension("tmp");
-                    if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-                        eprintln!("couldn't save {}", path.display());
+            loop {
+                let Ok((path, bytes)) = this.update(cx, |s, _| {
+                    s.dirty = false;
+                    (s.path.clone(), serde_json::to_vec(&s.data).unwrap_or_default())
+                }) else {
+                    return;
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        let tmp = path.with_extension("tmp");
+                        if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+                            eprintln!("couldn't save {}", path.display());
+                        }
+                    })
+                    .await;
+                let again = this.update(cx, |s, _| {
+                    if !s.dirty {
+                        s.saving = false;
                     }
-                })
-                .await;
+                    s.dirty
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -244,21 +402,62 @@ mod tests {
         Chapter { name: p.into(), path: p.into(), ..Default::default() }
     }
 
-    #[test]
-    fn resume_picks_progress_then_first_unread() {
-        let mut n = Novel { chapters: vec![ch("a"), ch("b"), ch("c")], ..Default::default() };
-        assert_eq!(n.resume_index(), 0);
-        n.read.insert("a".into());
-        assert_eq!(n.resume_index(), 1);
-        n.progress = Some(Progress { chapter: "c".into(), name: "c".into(), scroll: 0.2, at: 1 });
-        assert_eq!(n.resume_index(), 2);
-        assert_eq!(n.unread(), 2);
+    fn novel(chapters: &[&str]) -> Novel {
+        Novel { source: "s".into(), path: "/n".into(), name: "N".into(), chapters: Arc::new(chapters.iter().map(|c| ch(c)).collect()), ..Default::default() }
     }
 
     #[test]
-    fn unkept_novels_are_dropped() {
-        let n = Novel::default();
-        assert!(!n.kept());
-        assert!(Novel { in_library: true, ..Default::default() }.kept());
+    fn unread_counts_chapters_newer_than_the_latest_read() {
+        let mut n = novel(&["c1", "c2", "c3", "c4"]);
+        assert_eq!(n.unread(), 0, "unstarted novel has no backlog");
+
+        n.mark(&["c2".into()], true);
+        assert_eq!(n.unread(), 2, "c3 and c4 are newer than c2");
+
+        n.mark(&["c1".into()], false);
+        assert_eq!(n.unread(), 3, "explicit unread mark on c1 also counts");
+
+        n.mark(&["c1".into(), "c3".into(), "c4".into()], true);
+        assert_eq!(n.unread(), 0);
+        assert!(n.stats().caught_up);
+    }
+
+    #[test]
+    fn stats_match_reading_progress_calculation() {
+        let mut n = novel(&["c1", "c2", "c3", "c4"]);
+        assert_eq!(n.stats().read_fraction, None);
+        n.mark(&["c1".into()], true);
+        n.set_progress(Progress { chapter: "c2".into(), name: "c2".into(), scroll: 0.5, at: 10 });
+        let st = n.stats();
+        assert_eq!(st.unread, 3);
+        assert!(!st.caught_up);
+        assert!((st.read_fraction.unwrap() - 0.375).abs() < 1e-5, "1.5 / 4 = 0.375");
+    }
+
+    #[test]
+    fn chapters_are_marked_independently_and_clear_chapter_progress() {
+        let mut n = novel(&["c1", "c2", "c3"]);
+        n.set_progress(Progress { chapter: "c2".into(), name: "c2".into(), scroll: 0.6, at: 5 });
+        assert_eq!(n.resume_scroll("c2"), 0.6);
+        n.mark(&["c2".into()], true);
+        assert!(n.is_read("c2"));
+        assert!(!n.is_read("c1"));
+        assert_eq!(n.resume_scroll("c2"), 0.);
+        assert!(!n.chapter_progress.contains_key("c2"));
+    }
+
+    #[test]
+    fn continue_reading_never_falls_back_to_an_older_chapter() {
+        let mut n = novel(&["c1", "c2", "c3"]);
+        n.set_progress(Progress { chapter: "c2".into(), name: "c2".into(), scroll: 0.4, at: 1 });
+        assert_eq!(n.resume_at(), Some((1, 0.4)));
+
+        // Finished c2 -> opens next unread c3
+        n.mark(&["c2".into()], true);
+        assert_eq!(n.resume_at(), Some((2, 0.)));
+
+        // Caught up, so nothing to resume
+        n.mark(&["c3".into()], true);
+        assert_eq!(n.resume_at(), None);
     }
 }

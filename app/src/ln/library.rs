@@ -1,7 +1,7 @@
 //! Library, Updates and History, laid out like manga's.
 
 use super::plugins::Plugins;
-use super::store::LnStore;
+use super::store::{LnStore, Novel};
 use super::{OpenNovel, ReadChapter, cover_fetch};
 use crate::catalog::small_button;
 use crate::covers::{CARD_H, CARD_W, Covers, cover, grid};
@@ -246,10 +246,13 @@ impl Library {
         cx.emit(OpenNovel { source, path });
     }
 
-    /// Opens the reader where you stopped, or the novel's page if you haven't started.
+    /// Continues reading, or opens the novel's page.
     fn resume(&mut self, r: &Row, cx: &mut Context<Self>) {
-        match &r.last {
-            Some((chapter, ..)) => cx.emit(ReadChapter { source: r.source.clone(), path: r.path.clone(), chapter: chapter.clone() }),
+        let next = self.store.read(cx).get(&r.source, &r.path).and_then(|n| {
+            n.resume_at().and_then(|(i, _)| n.chapters.get(i)).map(|c| c.path.clone())
+        });
+        match next {
+            Some(chapter) => cx.emit(ReadChapter { source: r.source.clone(), path: r.path.clone(), chapter }),
             None => cx.emit(OpenNovel { source: r.source.clone(), path: r.path.clone() }),
         }
     }
@@ -683,20 +686,18 @@ impl Library {
             .into_any_element()
     }
 
-    fn row_of(n: &super::store::Novel) -> Row {
-        let started = n.progress.is_some() || !n.read.is_empty();
-        let total = n.chapters.len();
-        let unread = n.unread();
+    fn row_of(n: &Novel) -> Row {
+        let st = n.stats();
         Row {
             source: n.source.clone(),
             path: n.path.clone(),
             name: n.name.clone(),
             cover: n.cover.clone(),
             source_name: n.source_name.clone(),
-            unread,
-            total,
-            read: (started && total > 0).then(|| (total - unread) as f32 / total as f32),
-            caught_up: total > 0 && unread == 0,
+            unread: st.unread,
+            total: n.chapters.len(),
+            read: st.read_fraction,
+            caught_up: st.caught_up,
             last: n.progress.as_ref().map(|p| (p.chapter.clone(), p.name.clone(), p.scroll, p.at)),
         }
     }
@@ -802,7 +803,7 @@ impl Render for Library {
             for up in store.updates() {
                 let day = crate::manga::ymd(up.at);
                 let stored = store.get(&up.source, &up.path);
-                let new = stored.is_none_or(|n| !n.read.contains(&up.chapter_path));
+                let new = stored.is_none_or(|n| !n.is_read(&up.chapter_path));
                 let line = (up.chapter.clone(), up.chapter_path.clone(), new);
                 match drops.iter_mut().find(|d| d.day == day && d.source == up.source && d.path == up.path) {
                     Some(d) => d.chapters.push(line),
