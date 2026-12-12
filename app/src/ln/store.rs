@@ -1,12 +1,14 @@
-//! The light novel side's own library, history and updates, kept apart from manga in ln/library.json.
+//! Light novel library, history and updates.
 
 use crate::store::{Stats, now_ms};
 use gpui::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod db;
 
 mod arc_vec {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -266,7 +268,7 @@ const MAX_UPDATES: usize = 300;
 const UNDO_FOR: Duration = Duration::from_secs(8);
 
 pub struct LnStore {
-    path: PathBuf,
+    db: Arc<Mutex<db::Db>>,
     data: Data,
     saving: bool,
     dirty: bool,
@@ -277,11 +279,102 @@ pub struct LnStore {
 }
 
 impl LnStore {
+    fn rebuild_from(src: &Path, db_path: &Path, db: &mut db::Db, set_aside: bool) -> Option<Data> {
+        let mut data = std::fs::read(src).ok().and_then(|b| {
+            serde_json::from_slice::<Data>(&b)
+                .map_err(|e| eprintln!("{}: {e}", src.display()))
+                .ok()
+        })?;
+        for n in &mut data.novels {
+            n.migrate_read_marks();
+        }
+        data.novels.retain(Novel::kept);
+        let staging = db_path.with_extension("db.new");
+        let _ = std::fs::remove_file(&staging);
+        let built = {
+            let mut tmp = db::Db::new(staging.clone());
+            tmp.save(data.clone())
+        };
+        if let Err(e) = built {
+            eprintln!("{}: {e}", staging.display());
+            return Some(data);
+        }
+        if std::fs::rename(&staging, db_path).is_err() {
+            return Some(data);
+        }
+        match db.load() {
+            Ok(Some(stored)) => {
+                if set_aside {
+                    let _ = std::fs::rename(src, src.with_extension("json.pre-sqlite"));
+                }
+                Some(stored)
+            }
+            _ => Some(data),
+        }
+    }
+
+    fn restore_backup(db_path: &Path, db: &mut db::Db) -> Option<Data> {
+        let backup = db_path.with_extension("db.bak");
+        std::fs::copy(&backup, db_path).ok()?;
+        *db = db::Db::new(db_path.to_path_buf());
+        match db.load() {
+            Ok(Some(data)) => {
+                eprintln!("{} restored from {}", db_path.display(), backup.display());
+                Some(data)
+            }
+            _ => {
+                *db = db::Db::new(db_path.to_path_buf());
+                let _ = std::fs::remove_file(db_path);
+                None
+            }
+        }
+    }
+
+    fn recover(path: &Path, db_path: &Path, db: &mut db::Db) -> Data {
+        Self::rebuild_from(path, db_path, db, true)
+            .or_else(|| Self::restore_backup(db_path, db))
+            .or_else(|| Self::rebuild_from(&path.with_extension("json.pre-sqlite"), db_path, db, false))
+            .unwrap_or_default()
+    }
+
+    fn set_aside(db_path: &Path) {
+        for (from, to) in [("db", "db.broken"), ("db-wal", "db.broken-wal"), ("db-shm", "db.broken-shm")] {
+            let to = db_path.with_extension(to);
+            let _ = std::fs::remove_file(&to);
+            let _ = std::fs::rename(db_path.with_extension(from), to);
+        }
+    }
+
+    fn keep_a_backup(db_path: &Path) {
+        let (from, to) = (db_path.to_path_buf(), db_path.with_extension("db.bak"));
+        let run = move || {
+            if let Err(e) = db::backup(&from, &to) {
+                eprintln!("backup {}: {e}", to.display());
+            }
+        };
+        if cfg!(test) {
+            run();
+        } else {
+            std::thread::spawn(run);
+        }
+    }
+
     pub fn load(path: PathBuf) -> Self {
-        let mut data: Data = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| eprintln!("{}: {e}", path.display())).ok())
-            .unwrap_or_default();
+        let db_path = path.with_extension("db");
+        let mut db = db::Db::new(db_path.clone());
+        let mut data: Data = match db.load() {
+            Ok(Some(data)) => data,
+            Ok(None) => Self::recover(&path, &db_path, &mut db),
+            Err(e) => {
+                eprintln!("{}: {e}", db_path.display());
+                db = db::Db::new(db_path.clone());
+                Self::set_aside(&db_path);
+                Self::recover(&path, &db_path, &mut db)
+            }
+        };
+        if db_path.exists() {
+            Self::keep_a_backup(&db_path);
+        }
         for n in &mut data.novels {
             n.migrate_read_marks();
         }
@@ -290,7 +383,7 @@ impl LnStore {
             data.prefs.repos = Prefs::default().repos;
         }
         LnStore {
-            path,
+            db: Arc::new(Mutex::new(db)),
             data,
             saving: false,
             dirty: false,
@@ -523,17 +616,16 @@ impl LnStore {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             loop {
-                let Ok((path, bytes)) = this.update(cx, |s, _| {
+                let Ok((db, data)) = this.update(cx, |s, _| {
                     s.dirty = false;
-                    (s.path.clone(), serde_json::to_vec(&s.data).unwrap_or_default())
+                    (s.db.clone(), s.data.clone())
                 }) else {
                     return;
                 };
                 cx.background_executor()
                     .spawn(async move {
-                        let tmp = path.with_extension("tmp");
-                        if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-                            eprintln!("couldn't save {}", path.display());
+                        if let Err(e) = db.lock().unwrap().save(data) {
+                            eprintln!("couldn't save ln library: {e}");
                         }
                     })
                     .await;
@@ -644,6 +736,13 @@ mod tests {
         Novel { source: "s".into(), path: "/n".into(), name: "N".into(), chapters: Arc::new(chapters.iter().map(|c| ch(c)).collect()), ..Default::default() }
     }
 
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nano-ln-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn unread_counts_chapters_newer_than_the_latest_read() {
         let mut n = novel(&["c1", "c2", "c3", "c4"]);
@@ -727,5 +826,79 @@ mod tests {
         let mut dropped = vec![];
         restore_removed(&mut dropped, vec![old]);
         assert!(dropped.len() == 1 && dropped[0].in_library);
+    }
+
+    #[test]
+    fn the_old_json_library_moves_into_sqlite_once() {
+        let d = test_dir("migrate");
+        let json = d.join("library.json");
+        let old = serde_json::json!({
+            "novels": [{
+                "source": "rr",
+                "source_name": "Royal Road",
+                "path": "/n1",
+                "name": "Story",
+                "in_library": true,
+                "added_at": 10,
+                "chapters": [{"name": "Ch 1", "path": "/c1"}, {"name": "Ch 2", "path": "/c2"}],
+                "read": ["/c1"],
+                "progress": {"chapter": "/c2", "name": "Ch 2", "scroll": 0.5, "at": 20}
+            }],
+            "updates": [],
+            "prefs": {"font_size": 22.0, "repos": ["https://example.com/p.json"]}
+        });
+        std::fs::write(&json, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = LnStore::load(json.clone());
+        let n = store.get("rr", "/n1").unwrap();
+        assert!(n.is_read("/c1"));
+        assert_eq!(n.chapter_progress.get("/c2"), Some(&0.5));
+        assert_eq!(store.prefs().font_size, 22.);
+        assert!(!json.exists());
+        assert!(d.join("library.json.pre-sqlite").exists());
+        assert!(d.join("library.db").exists());
+        assert!(d.join("library.db.bak").exists());
+
+        // Reloading reads from SQLite directly.
+        let again = LnStore::load(json);
+        assert!(again.get("rr", "/n1").unwrap().is_read("/c1"));
+    }
+
+    #[test]
+    fn a_broken_database_comes_back_from_the_last_backup() {
+        let d = test_dir("recover-bak");
+        let json = d.join("library.json");
+        let mut data = Data::default();
+        let mut n = novel(&["c1"]);
+        n.in_library = true;
+        data.novels.push(n);
+        db::Db::new(d.join("library.db")).save(data).unwrap();
+        db::backup(&d.join("library.db"), &d.join("library.db.bak")).unwrap();
+        std::fs::write(d.join("library.db"), b"not sqlite").unwrap();
+        let store = LnStore::load(json);
+        assert!(store.get("s", "/n").is_some());
+        assert!(d.join("library.db.broken").exists());
+    }
+
+    #[test]
+    fn without_a_backup_it_falls_back_to_the_copy_kept_at_the_upgrade() {
+        let d = test_dir("recover-pre");
+        let json = d.join("library.json");
+        let old = serde_json::json!({
+            "novels": [{"source": "s", "path": "/n", "name": "N", "in_library": true}],
+            "updates": [],
+            "prefs": {}
+        });
+        std::fs::write(d.join("library.json.pre-sqlite"), serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::write(d.join("library.db"), b"broken").unwrap();
+        let store = LnStore::load(json);
+        assert!(store.get("s", "/n").is_some());
+    }
+
+    #[test]
+    fn with_nothing_left_it_starts_empty_instead_of_failing() {
+        let d = test_dir("empty");
+        std::fs::write(d.join("library.db"), b"broken").unwrap();
+        let store = LnStore::load(d.join("library.json"));
+        assert!(store.library().is_empty());
     }
 }
