@@ -850,6 +850,8 @@ fn merge(cfg: &Config, body: &Msg, full: bool) -> Result<Reply, String> {
         .header("X-Device-Name", "Nano")
         .header("X-Sync-Cursor", if full { "0".into() } else { cfg.cursor.to_string() })
         .header("X-Sync-Full", if full { "true" } else { "false" })
+        // Lets an empty list clear a series' categories.
+        .header("X-Sync-Known-Fields", "manga=1-17,19-536870911")
         .header("Content-Type", "application/octet-stream")
         .header("Content-Encoding", "gzip")
         .send(&gz[..])
@@ -1249,13 +1251,12 @@ impl Store {
             sent.push(Sent { source: s.source.clone(), url: s.url().to_string(), snapshot: Snapshot::of(s, &categories), raw });
         }
         put_sources(&mut body, sources);
-        let categories = self.categories_changed();
-        if categories {
-            for c in self.categories() {
-                body.push(B_CATEGORIES, &category_msg(&c, c.version + 1));
-            }
+        // Category numbers refer to this list.
+        let changed = self.categories_changed();
+        for c in self.categories() {
+            body.push(B_CATEGORIES, &category_msg(&c, c.version + changed as i64));
         }
-        (body, sent, categories)
+        (body, sent, changed)
     }
 
     fn sync_dirty_v1(&self) -> bool {
@@ -1351,6 +1352,27 @@ mod tests {
         let mut s = Series::new("7537715367149829912".into(), "Comix".into(), json!({ "url": "/m", "title": "T" }));
         s.chapters = Arc::new((0..4).rev().map(|i| json!({ "url": format!("/c{i}"), "name": format!("Ch.{i}") })).collect());
         s
+    }
+
+    #[test]
+    fn every_upload_carries_the_category_list() {
+        let dir = std::env::temp_dir().join(format!("nano-upload-categories-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cats = categories()[..3].to_vec();
+        let mut s = series();
+        s.in_library = true;
+        s.categories = vec![1];
+        s.sync = Some(Meta { sent: Snapshot::of(&s, &cats) });
+        // Only the series changed category
+        s.categories = vec![3];
+        std::fs::write(dir.join("library.json"), json!({ "series": [s], "categories": cats }).to_string()).unwrap();
+        let (body, _, changed) = Store::load(dir.join("library.json")).sync_outgoing();
+        let manga = Msg::parse(body.all(B_MANGA).next().unwrap()).unwrap();
+        let sent: Vec<(i64, i64)> = body.all(B_CATEGORIES).filter_map(Msg::parse).map(|c| (c.int(CAT_ORDER), c.int(CAT_VERSION))).collect();
+        assert_eq!(manga.ints(M_CATEGORIES), [2]);
+        assert!(!changed);
+        assert_eq!(sent, [(0, 1), (1, 1), (2, 1)], "all of them, at their own versions so the server keeps its copies");
     }
 
     #[test]
