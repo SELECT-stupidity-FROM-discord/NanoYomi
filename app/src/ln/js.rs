@@ -303,6 +303,7 @@ mod tests {
     const FAKE: &str = r#"
         const { load } = require('cheerio');
         const { NovelStatus } = require('@libs/novelStatus');
+        if (require('@libs/pluginError')) throw new Error('plugins should fall back to their own');
         const dayjs = require('dayjs');
         class P {
             id = 'fake'; name = 'Fake'; version = '1.0.0'; site = 'https://example.com/'; icon = 'x.png';
