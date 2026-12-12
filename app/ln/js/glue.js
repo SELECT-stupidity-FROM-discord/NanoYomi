@@ -42,6 +42,8 @@ const libs = {
     },
   },
   '@libs/storage': { storage: store, localStorage: store, sessionStorage: mem() },
+  // Plugins fall back to their own copy.
+  '@libs/pluginError': null,
 };
 export const install = ({ cheerio, Parser, dayjs }) => Object.assign(libs, { cheerio, htmlparser2: { Parser }, dayjs });
 
