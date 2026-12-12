@@ -1,24 +1,33 @@
 //! A novel's page: its details, a library button, and the chapters.
 
+use super::cover_fetch;
 use super::plugins::{Details, Plugins, Source};
 use super::store::{LnStore, Novel};
-use super::cover_fetch;
 use crate::covers::Covers;
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
-use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, heading, pill, u};
+use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, PANEL_BG, RULE, SURFACE, TEXT, heading, pill, u};
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img, list, prelude::FluentBuilder, relative, rgb,
+    Animation, AnimationExt, AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, ListAlignment, ListState, ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, Window, canvas, div, img, list, prelude::FluentBuilder, relative, rgb,
 };
-
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 const PAD: f32 = 24.;
 const DATE_W: f32 = 96.;
+const TAGS_SHOWN: usize = 6;
+const DESC_FOLD_CHARS: usize = 240;
+const DESC_FOLD_H: f32 = 120.;
 
 fn mono(d: gpui::Div) -> gpui::Div {
     d.font_family(crate::fonts::mono()).text_size(u(12.))
+}
+
+fn measure(into: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| into.set(f32::from(bounds.size.height) / crate::zoom()), |_, _, _, _| {}).absolute().size_full()
 }
 
 pub enum NovelEvent {
@@ -40,6 +49,11 @@ pub struct NovelView {
     order: Vec<usize>,
     zoom_seen: f32,
     search: Entity<TextInput>,
+    tags_open: bool,
+    desc_blocks: Vec<crate::rich::Block>,
+    desc_open: bool,
+    desc_moves: usize,
+    desc_full: Rc<Cell<f32>>,
     /// The chapter whose actions menu is open, and where it opened.
     row_menu: Option<(usize, gpui::Point<gpui::Pixels>)>,
     _subs: Vec<Subscription>,
@@ -59,6 +73,7 @@ impl NovelView {
         let name = plugins.read(cx).entry(source).map_or(source.to_string(), |e| e.name.clone());
         let stored = store.read(cx).get(source, path).cloned();
         let novel = stored.unwrap_or_else(|| Novel { source: source.into(), source_name: name, path: path.into(), ..Default::default() });
+        let desc_blocks = if novel.summary.trim().is_empty() { vec![] } else { crate::rich::parse(&novel.summary) };
         let search = cx.new(|cx| TextInput::new("Search chapters…", cx));
         let sub = cx.observe(&store, |this, store, cx| {
             if let Some(s) = store.read(cx).get(&this.novel.source, &this.novel.path) {
@@ -77,7 +92,27 @@ impl NovelView {
             cx.notify();
         });
         let typed = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
-        let mut this = NovelView { store, plugins, cache, source: src, novel, loading: false, error: None, covers: Covers::default(), list: ListState::new(0, ListAlignment::Top, u(800.)), order: vec![], zoom_seen: crate::zoom(), search, row_menu: None, _subs: vec![sub, typed] };
+        let mut this = NovelView {
+            store,
+            plugins,
+            cache,
+            source: src,
+            novel,
+            loading: false,
+            error: None,
+            covers: Covers::default(),
+            list: ListState::new(0, ListAlignment::Top, u(800.)),
+            order: vec![],
+            zoom_seen: crate::zoom(),
+            search,
+            tags_open: false,
+            desc_blocks,
+            desc_open: false,
+            desc_moves: 0,
+            desc_full: Rc::new(Cell::new(0.)),
+            row_menu: None,
+            _subs: vec![sub, typed],
+        };
         this.refresh(cx);
         this
     }
@@ -95,12 +130,16 @@ impl NovelView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         let Some(source) = self.source.clone() else {
             self.error = Some(format!("{} isn't installed. Install it in Extensions to refresh this novel.", self.novel.source_name).into());
             return;
         };
         self.loading = true;
         self.error = None;
+        cx.notify();
         let path = self.novel.path.clone();
         cx.spawn(async move |this, cx| {
             let result = super::guarded(cx, || source.novel(&path)).await;
@@ -124,6 +163,7 @@ impl NovelView {
         fill(&mut n.author, d.author);
         fill(&mut n.status, d.status);
         fill(&mut n.genres, d.genres);
+        self.desc_blocks = if n.summary.trim().is_empty() { vec![] } else { crate::rich::parse(&n.summary) };
         // A plugin that finds no chapters shouldn't wipe the ones already known.
         let found = (!d.chapters.is_empty()).then_some(d.chapters);
         if let Some(chapters) = &found {
@@ -183,8 +223,12 @@ impl NovelView {
         let url = Some(self.novel.cover.clone()).filter(|c| !c.is_empty());
         let image = self.covers.get(&self.cache, how, url.as_deref(), |v: &mut NovelView| &mut v.covers, cx);
         let n = &self.novel;
+        let updating = self.loading;
         let kicker = [n.source_name.as_str(), n.status.as_str()].iter().filter(|s| !s.is_empty()).map(|s| s.to_uppercase()).collect::<Vec<_>>().join(" · ");
         let tags: Vec<SharedString> = n.genres.split(',').map(|t| t.trim().to_string().into()).filter(|t: &SharedString| !t.is_empty()).collect();
+        let shown = if self.tags_open { tags.len() } else { tags.len().min(TAGS_SHOWN) };
+        let more = tags.len() - shown;
+        let tags_open = self.tags_open;
         let resume = n.resume_at().and_then(|(i, _)| n.chapters.get(i).map(|c| (i, c.name.clone())));
         let label = match (&n.progress, &resume) {
             (Some(p), Some((_, name))) if name == &p.name => format!("Continue · {name}"),
@@ -194,20 +238,59 @@ impl NovelView {
         };
         let newest = n.chapters.len().saturating_sub(1);
         let (start, in_library, has_chapters) = (resume.map_or_else(|| n.resume_index(), |(i, _)| i), n.in_library, !n.chapters.is_empty());
+        let installed = self.source.is_some();
+
         div()
+            .relative()
             .w_full()
             .flex()
             .flex_col()
             .gap(u(14.))
             .px(u(PAD))
             .pt(u(22.))
-            .pb(u(20.))
+            .pb(u(24.))
+            .when(updating, |d| {
+                let bar = div().absolute().top_0().h_full().w(relative(0.3)).bg(rgb(ACCENT)).with_animation(
+                    "ln-update-sweep",
+                    Animation::new(std::time::Duration::from_millis(1100)).repeat(),
+                    |d, t| d.left(relative(t * 1.3 - 0.3)),
+                );
+                d.child(div().absolute().top_0().left_0().w_full().h(u(2.)).overflow_hidden().child(bar))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(div().flex_1().min_w_0().truncate().font_family(crate::fonts::mono()).text_size(u(11.)).text_color(rgb(ACCENT_TEXT)).child(kicker))
+                    .when(installed, |d| {
+                        let icon = gpui::svg().path("icons/refresh.svg").size(u(15.)).text_color(rgb(MUTED)).group_hover("ln-refresh", |s| s.text_color(rgb(TEXT)));
+                        let icon = if updating {
+                            icon.with_animation("ln-refresh-spin", Animation::new(std::time::Duration::from_millis(900)).repeat(), |s, t| {
+                                s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::TAU * t)))
+                            })
+                            .into_any_element()
+                        } else {
+                            icon.into_any_element()
+                        };
+                        d.child(
+                            div()
+                                .id("ln-refresh")
+                                .group("ln-refresh")
+                                .flex_none()
+                                .size(u(30.))
+                                .rounded(u(15.))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!updating, |d| d.cursor_pointer().hover(|s| s.bg(rgb(SURFACE))))
+                                .child(icon)
+                                .tooltip(move |_, cx| cx.new(|_| crate::Tip(if updating { "Refreshing…" } else { "Refresh" }.into())).into())
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        )
+                    })
                     .child(
                         div()
                             .id("ln-close")
@@ -250,9 +333,36 @@ impl NovelView {
                             .child(div().font_family(crate::fonts::display()).font_weight(FontWeight::EXTRA_BOLD).text_size(u(28.)).line_height(relative(1.)).line_clamp(4).text_ellipsis().child(n.name.to_uppercase()))
                             .when(!n.author.is_empty(), |d| d.child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(n.author.clone())))
                             .when(!tags.is_empty(), |d| {
-                                d.child(div().flex().flex_wrap().gap(u(6.)).mt_1().children(tags.into_iter().map(|t| {
-                                    div().px(u(9.)).py(u(2.)).rounded(u(11.)).border_1().border_color(rgb(LINE)).text_size(u(12.)).text_color(rgb(BODY)).child(t)
-                                })))
+                                let toggle = (more > 0 || tags_open).then(|| {
+                                    let label = if tags_open { "Show less".to_string() } else { format!("+{more} more") };
+                                    div()
+                                        .id("ln-tags-toggle")
+                                        .px(u(9.))
+                                        .py(u(2.))
+                                        .rounded(u(11.))
+                                        .border_1()
+                                        .border_color(rgb(LINE))
+                                        .text_size(u(12.))
+                                        .text_color(rgb(MUTED))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(HOVER)))
+                                        .child(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tags_open = !this.tags_open;
+                                            cx.notify();
+                                        }))
+                                });
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(u(6.))
+                                        .mt_1()
+                                        .children(tags.into_iter().take(shown).map(|t| {
+                                            div().px(u(9.)).py(u(2.)).rounded(u(11.)).border_1().border_color(rgb(LINE)).text_size(u(12.)).text_color(rgb(BODY)).child(t)
+                                        }))
+                                        .children(toggle),
+                                )
                             }),
                     ),
             )
@@ -268,7 +378,7 @@ impl NovelView {
                         })))
                     })
                     .when(has_chapters, |d| {
-                        d.child(pill("ln-newest", "Newest chapter", false).on_click(cx.listener(move |this, _, _, cx| {
+                        d.child(pill("ln-newest", "Latest chapter", false).on_click(cx.listener(move |this, _, _, cx| {
                             this.ensure_stored(cx);
                             cx.emit(NovelEvent::Read(newest));
                         })))
@@ -280,7 +390,72 @@ impl NovelView {
                     ),
             )
             .children(self.error.clone().map(|e| div().text_color(rgb(ACCENT_TEXT)).child(e)))
-            .when(!n.summary.is_empty(), |d| d.child(div().text_size(u(14.)).line_height(relative(1.55)).text_color(rgb(BODY)).child(crate::rich::render_blocks(&crate::rich::parse(&n.summary)))))
+            .when(!self.desc_blocks.is_empty(), |d| {
+                let long = n.summary.chars().count() > DESC_FOLD_CHARS || n.summary.lines().count() > 4;
+                let (open, moves, full) = (self.desc_open, self.desc_moves, self.desc_full.get());
+                let text = div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .text_size(u(14.))
+                    .line_height(relative(1.55))
+                    .text_color(rgb(BODY))
+                    .child(crate::rich::render_blocks(&self.desc_blocks))
+                    .child(measure(self.desc_full.clone()));
+                if !long {
+                    return d.child(text);
+                }
+                let fold = DESC_FOLD_H.min(if full > 0. { full } else { DESC_FOLD_H });
+                let fade = || {
+                    div().absolute().bottom_0().left_0().right_0().h(u(48.)).bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgba(PANEL_BG << 8), 0.),
+                        gpui::linear_color_stop(rgb(PANEL_BG), 1.),
+                    ))
+                };
+                let ease = || Animation::new(std::time::Duration::from_millis(260)).with_easing(gpui::ease_out_quint());
+                let moving = moves > 0 && full > fold;
+                let (from, to) = if open { (fold, full) } else { (full, fold) };
+                let body = div().relative().w_full().overflow_hidden().child(text);
+                let body = match (moving, open) {
+                    (true, _) => body
+                        .child(fade().with_animation(("ln-desc-fade", moves), ease(), move |d, t| d.opacity(if open { 1. - t } else { t })))
+                        .with_animation(("ln-desc-fold", moves), ease(), move |d, t| d.h(u(from + (to - from) * t)))
+                        .into_any_element(),
+                    (false, true) => body.into_any_element(),
+                    (false, false) => body.h(u(fold)).child(fade()).into_any_element(),
+                };
+                let arrow = gpui::svg().path("icons/chevron.svg").flex_none().size(u(14.)).text_color(rgb(FAINT));
+                let arrow = if moving {
+                    arrow
+                        .with_animation(("ln-desc-arrow", moves), ease(), move |s, t| {
+                            let turn = if open { t } else { 1. - t };
+                            s.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI * turn)))
+                        })
+                        .into_any_element()
+                } else if open {
+                    arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI))).into_any_element()
+                } else {
+                    arrow.into_any_element()
+                };
+                let toggle = div()
+                    .id("ln-desc-more")
+                    .pt(u(4.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .child(div().text_size(u(12.)).child(if open { "Show less" } else { "Show more" }))
+                    .child(arrow)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.desc_open = !this.desc_open;
+                        this.desc_moves += 1;
+                        cx.notify();
+                    }));
+                d.child(div().flex().flex_col().items_center().child(div().w_full().child(body)).child(toggle))
+            })
             .into_any_element()
     }
 
