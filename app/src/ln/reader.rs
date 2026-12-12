@@ -54,8 +54,8 @@ impl LnReader {
             }
         });
         let index = index.min(novel.chapters.len().saturating_sub(1));
+        let at = novel.chapters.get(index).map_or(0., |c| novel.resume_scroll(&c.path));
         let mut this = LnReader { store, source, novel, index, state: State::Loading, scroll: ScrollHandle::new(), generation: 0, saved: -1., focus, _saver: saver };
-        let at = this.novel.progress.as_ref().filter(|p| this.novel.chapters.get(index).is_some_and(|c| c.path == p.chapter)).map_or(0., |p| p.scroll);
         this.load(index, at, cx);
         this
     }
@@ -74,11 +74,16 @@ impl LnReader {
         }
         self.saved = at;
         let (source, path, ch) = (self.novel.source.clone(), self.novel.path.clone(), ch.clone());
+        let progress = Progress { chapter: ch.path.clone(), name: ch.name.clone(), scroll: at, at: now_ms() };
+        self.novel.set_progress(progress.clone());
+        if at >= 0.95 {
+            self.novel.mark(std::slice::from_ref(&ch.path), true);
+        }
         self.store.update(cx, |s, cx| {
             s.edit(&source, &path, cx, |n| {
-                n.progress = Some(Progress { chapter: ch.path.clone(), name: ch.name.clone(), scroll: at, at: now_ms() });
+                n.set_progress(progress);
                 if at >= 0.95 {
-                    n.read.insert(ch.path);
+                    n.mark(&[ch.path], true);
                 }
             })
         });
@@ -176,16 +181,18 @@ impl LnReader {
         // Leaving forward counts as finishing.
         if to > self.index {
             let (source, path, done) = (self.novel.source.clone(), self.novel.path.clone(), self.novel.chapters[self.index].path.clone());
+            self.novel.mark(std::slice::from_ref(&done), true);
             self.store.update(cx, |s, cx| {
                 s.edit(&source, &path, cx, |n| {
-                    n.read.insert(done);
+                    n.mark(&[done], true);
                 })
             });
         } else {
             self.save(cx);
         }
         self.scroll.set_offset(point(px(0.), px(0.)));
-        self.load(to, 0., cx);
+        let restore = self.novel.chapters.get(to).map_or(0., |c| self.novel.resume_scroll(&c.path));
+        self.load(to, restore, cx);
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {

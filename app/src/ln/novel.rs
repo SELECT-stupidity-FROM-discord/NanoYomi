@@ -6,11 +6,13 @@ use super::cover_fetch;
 use crate::covers::Covers;
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
-use crate::{ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, heading, pill, u};
+use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, heading, pill, u};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img, list, prelude::FluentBuilder, relative, rgb,
 };
+
+use std::sync::Arc;
 
 const PAD: f32 = 24.;
 const DATE_W: f32 = 96.;
@@ -61,8 +63,16 @@ impl NovelView {
         let sub = cx.observe(&store, |this, store, cx| {
             if let Some(s) = store.read(cx).get(&this.novel.source, &this.novel.path) {
                 this.novel.in_library = s.in_library;
-                this.novel.read = s.read.clone();
+                this.novel.marks = s.marks.clone();
+                this.novel.bookmarks = s.bookmarks.clone();
+                this.novel.chapter_progress = s.chapter_progress.clone();
                 this.novel.progress = s.progress.clone();
+            } else {
+                this.novel.in_library = false;
+                this.novel.marks.clear();
+                this.novel.bookmarks.clear();
+                this.novel.chapter_progress.clear();
+                this.novel.progress = None;
             }
             cx.notify();
         });
@@ -109,7 +119,7 @@ impl NovelView {
         // A plugin that finds no chapters shouldn't wipe the ones already known.
         let found = (!d.chapters.is_empty()).then_some(d.chapters);
         if let Some(chapters) = &found {
-            n.chapters = chapters.clone();
+            n.chapters = Arc::new(chapters.clone());
         }
         let stored = self.store.read(cx).get(&n.source, &n.path).is_some();
         if stored {
@@ -141,17 +151,15 @@ impl NovelView {
         self.ensure_stored(cx);
         self.row_menu = None;
         let (source, path) = (self.novel.source.clone(), self.novel.path.clone());
-        self.store.update(cx, |s, cx| {
-            s.edit(&source, &path, cx, |n| {
-                for p in paths {
-                    if read {
-                        n.read.insert(p);
-                    } else {
-                        n.read.remove(&p);
-                    }
-                }
-            })
-        });
+        self.store.update(cx, |s, cx| s.edit(&source, &path, cx, |n| n.mark(&paths, read)));
+        cx.notify();
+    }
+
+    fn toggle_bookmark(&mut self, ch_path: String, cx: &mut Context<Self>) {
+        self.ensure_stored(cx);
+        self.row_menu = None;
+        let (source, path) = (self.novel.source.clone(), self.novel.path.clone());
+        self.store.update(cx, |s, cx| s.edit(&source, &path, cx, |n| n.toggle_bookmark(&ch_path)));
         cx.notify();
     }
 }
@@ -164,13 +172,15 @@ impl NovelView {
         let n = &self.novel;
         let kicker = [n.source_name.as_str(), n.status.as_str()].iter().filter(|s| !s.is_empty()).map(|s| s.to_uppercase()).collect::<Vec<_>>().join(" · ");
         let tags: Vec<SharedString> = n.genres.split(',').map(|t| t.trim().to_string().into()).filter(|t: &SharedString| !t.is_empty()).collect();
-        let label = match &n.progress {
-            Some(p) => format!("Continue · {}", p.name),
-            None if n.read.is_empty() => "Start reading".to_string(),
-            None => "Read next".to_string(),
+        let resume = n.resume_at().and_then(|(i, _)| n.chapters.get(i).map(|c| (i, c.name.clone())));
+        let label = match (&n.progress, &resume) {
+            (Some(p), Some((_, name))) if name == &p.name => format!("Continue · {name}"),
+            (_, Some((_, name))) if !n.marks.is_empty() => format!("Next · {name}"),
+            _ if n.marks.is_empty() && n.progress.is_none() => "Start reading".to_string(),
+            _ => "Read again".to_string(),
         };
         let newest = n.chapters.len().saturating_sub(1);
-        let (start, in_library, has_chapters) = (n.resume_index(), n.in_library, !n.chapters.is_empty());
+        let (start, in_library, has_chapters) = (resume.map_or_else(|| n.resume_index(), |(i, _)| i), n.in_library, !n.chapters.is_empty());
         div()
             .w_full()
             .flex()
@@ -329,8 +339,13 @@ impl NovelView {
     fn row(&mut self, r: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(i) = self.order.get(r).copied() else { return div().into_any_element() };
         let Some(c) = self.novel.chapters.get(i).cloned() else { return div().into_any_element() };
-        let read = self.novel.read.contains(&c.path);
-        let here = self.novel.progress.as_ref().filter(|p| p.chapter == c.path && !read).map(|p| format!("{}% read", (p.scroll * 100.).round() as u32));
+        let read = self.novel.is_read(&c.path);
+        let bookmarked = self.novel.bookmarks.contains(&c.path);
+        let partial = (!read)
+            .then(|| self.novel.chapter_progress.get(&c.path).copied())
+            .flatten()
+            .filter(|&s| s > 0. && s < 0.95)
+            .map(|s| format!("{}% read", (s * 100.).round() as u32));
         let open = self.row_menu.is_some_and(|(m, _)| m == i);
         div()
             .w_full()
@@ -354,8 +369,15 @@ impl NovelView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(rgb(if read { FAINT } else { TEXT })).child(c.name.clone()))
-                            .children(here.map(|h| div().truncate().text_size(u(12.)).text_color(rgb(ACCENT_TEXT)).child(h))),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(6.))
+                                    .when(bookmarked, |d| d.child(gpui::svg().path("icons/bookmark.svg").flex_none().size(u(12.)).text_color(rgb(ACCENT))))
+                                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(rgb(if read { FAINT } else { TEXT })).child(c.name.clone())),
+                            )
+                            .children(partial.map(|h| div().truncate().text_size(u(12.)).text_color(rgb(ACCENT_TEXT)).child(h))),
                     )
                     .child(mono(div()).flex_none().w(u(DATE_W)).truncate().text_color(rgb(if read { FAINT } else { MUTED })).child(c.release.clone()))
                     .child(
@@ -395,10 +417,12 @@ impl NovelView {
     fn row_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (i, at) = self.row_menu?;
         let path = self.novel.chapters.get(i)?.path.clone();
-        let read = self.novel.read.contains(&path);
+        let read = self.novel.is_read(&path);
+        let bookmarked = self.novel.bookmarks.contains(&path);
         // The list runs oldest first, so the ones before it are the older chapters.
         let older = i;
         let item = |id: &'static str, label: String| div().id(id).px(u(12.)).py(u(7.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER))).child(label);
+        let bm_path = path.clone();
         let menu = div()
             .id("ln-chapter-actions")
             .occlude()
@@ -416,6 +440,7 @@ impl NovelView {
                     this.mark(paths, true, cx);
                 })))
             })
+            .child(item("ln-bookmark", if bookmarked { "Remove bookmark".into() } else { "Bookmark".into() }).on_click(cx.listener(move |this, _, _, cx| this.toggle_bookmark(bm_path.clone(), cx))))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.row_menu = None;
                 cx.notify();
