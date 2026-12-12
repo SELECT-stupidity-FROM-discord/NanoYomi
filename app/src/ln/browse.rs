@@ -10,7 +10,7 @@ use crate::segmented::Segmented;
 use crate::{ACCENT_TEXT, MUTED, TEXT, heading, u};
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder, rgb, uniform_list,
 };
 use std::ops::Range;
@@ -197,7 +197,11 @@ impl Browse {
         let item = self.items[i].clone();
         let how = cover_fetch(self.plugins.read(cx), &source.id);
         let image = self.covers.get(&self.cache, how, Some(item.cover.as_str()).filter(|c| !c.is_empty()), |b: &mut Browse| &mut b.covers, cx);
+        let (ms, msn, mp, mn, mc) = (source.id.clone(), source.name.clone(), item.path.clone(), item.name.clone(), item.cover.clone());
         card(("ln-browse", i), image, &item.name, self.card_w, 0, vec![])
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                super::menu::show(ms.clone(), msn.clone(), mp.clone(), mn.clone(), mc.clone(), ev.position, cx);
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let (Some(s), Some(item)) = (this.source.as_ref(), this.items.get(i)) {
                     cx.emit(OpenNovel { source: s.id.clone(), path: item.path.clone() });

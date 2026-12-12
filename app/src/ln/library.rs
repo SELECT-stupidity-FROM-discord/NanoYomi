@@ -12,7 +12,7 @@ use crate::store::{ago, now_ms};
 use crate::{ACCENT, ACCENT_TEXT, BODY, FAINT, HOVER, LINE, MUTED, RULE, SURFACE, TEXT, heading, pill, u};
 use gpui::{
     AnimationExt, AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, Render, RenderImage, ScrollHandle, StatefulInteractiveElement,
+    ListState, MouseButton, MouseDownEvent, ParentElement, Render, RenderImage, ScrollHandle, StatefulInteractiveElement,
     Styled, Subscription, Task, UniformListScrollHandle, Window, div, list, prelude::FluentBuilder, relative, rgb,
     uniform_list,
 };
@@ -402,9 +402,12 @@ impl Library {
             .map(|(ix, r)| {
                 let image = self.image(&r.source, &r.cover, cx);
                 let Some((_, chapter, scroll, at)) = r.last.clone() else { return div().into_any_element() };
-                let (open, go, rm_source, rm_path) = (r.clone(), r.clone(), r.source.clone(), r.path.clone());
+                let (open, go, menu_r, rm_source, rm_path) = (r.clone(), r.clone(), r.clone(), r.source.clone(), r.path.clone());
                 div()
                     .id(("ln-shelf", ix))
+                    .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                        super::menu::show(menu_r.source.clone(), menu_r.source_name.clone(), menu_r.path.clone(), menu_r.name.clone(), menu_r.cover.clone(), ev.position, cx);
+                    })
                     .group("ln-shelf-card")
                     .w(u(w))
                     .flex_none()
@@ -648,6 +651,7 @@ impl Library {
     fn line(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let i = self.shown[row];
         let r = self.rows[i].clone();
+        let menu_r = r.clone();
         let image = self.image(&r.source, &r.cover, cx);
         let chapter = r.last.as_ref().map_or_else(|| format!("{} chapters", r.total), |l| l.1.clone());
         let when = r.last.as_ref().map_or(String::new(), |l| ago(l.3, now_ms()));
@@ -684,12 +688,16 @@ impl Library {
                     .text_color(rgb(ACCENT_TEXT))
                     .map(|d| if unread > 0 { d.child(format!("{unread} new")) } else { d.child(crate::check(16., ACCENT_TEXT)) }),
             )
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                super::menu::show(menu_r.source.clone(), menu_r.source_name.clone(), menu_r.path.clone(), menu_r.name.clone(), menu_r.cover.clone(), ev.position, cx);
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.open(r.source.clone(), r.path.clone(), cx)));
         div().w_full().px(u(PAD)).child(line).into_any_element()
     }
 
     fn card(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let r = self.rows[i].clone();
+        let menu_r = r.clone();
         let image = self.image(&r.source, &r.cover, cx);
         let sub = match r.unread {
             _ if r.caught_up => format!("Caught up · {}", r.source_name),
@@ -706,6 +714,9 @@ impl Library {
             .child(card_cover(cover(image, &r.name, self.card_w, self.card_w * CARD_H / CARD_W, r.unread), r.read, r.caught_up))
             .child(div().text_size(u(13.5)).font_weight(FontWeight::MEDIUM).truncate().child(r.name.clone()))
             .child(div().mt(u(-5.)).text_size(u(12.)).text_color(rgb(FAINT)).truncate().child(sub))
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                super::menu::show(menu_r.source.clone(), menu_r.source_name.clone(), menu_r.path.clone(), menu_r.name.clone(), menu_r.cover.clone(), ev.position, cx);
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.open(r.source.clone(), r.path.clone(), cx)))
             .into_any_element()
     }
@@ -715,6 +726,7 @@ impl Library {
             let d = &self.drops[i];
             (d.source.clone(), d.path.clone(), d.name.clone(), d.source_name.clone(), d.cover.clone())
         };
+        let (ms, msn, mp, mn, mc) = (source.clone(), source_name.clone(), path.clone(), name.clone(), cover_url.clone());
         let chapters = self.drops[i].chapters.clone();
         let image = self.image(&source, &cover_url, cx);
         let fresh: Vec<&(String, String, bool)> = chapters.iter().filter(|c| c.2).collect();
@@ -754,6 +766,9 @@ impl Library {
         };
         div()
             .id(("ln-drop", i))
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                super::menu::show(ms.clone(), msn.clone(), mp.clone(), mn.clone(), mc.clone(), ev.position, cx);
+            })
             .h_full()
             .flex()
             .gap(u(16.))
@@ -858,9 +873,12 @@ impl Library {
         let image = self.image(&r.source, &r.cover, cx);
         let Some((_, chapter, scroll, at)) = r.last.clone() else { return div().into_any_element() };
         let w = self.card_w;
-        let (title, go, rm_source, rm_path) = (r.clone(), r.clone(), r.source.clone(), r.path.clone());
+        let (title, go, menu_r, rm_source, rm_path) = (r.clone(), r.clone(), r.clone(), r.source.clone(), r.path.clone());
         div()
             .id(("ln-history", i))
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                super::menu::show(menu_r.source.clone(), menu_r.source_name.clone(), menu_r.path.clone(), menu_r.name.clone(), menu_r.cover.clone(), ev.position, cx);
+            })
             .group("ln-history-card")
             .w(u(w))
             .flex()

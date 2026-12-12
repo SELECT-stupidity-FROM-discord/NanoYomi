@@ -6,6 +6,7 @@ mod browser;
 mod catalog;
 pub mod js;
 mod library;
+mod menu;
 mod novel;
 mod palette;
 pub mod plugins;
@@ -135,6 +136,7 @@ pub struct LnApp {
     closing: Option<Entity<novel::NovelView>>,
     panel_moves: usize,
     reader: Option<(Entity<reader::LnReader>, Subscription)>,
+    menu: Entity<menu::NovelMenu>,
     pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     side_moves: Reflow,
     icons: Covers,
@@ -160,6 +162,7 @@ impl LnApp {
         plugins.update(cx, |p, cx| p.refresh_index(repos, cx));
         let library = cx.new(|cx| library::Library::new(store.clone(), plugins.clone(), cache.clone(), cx));
         let browse = cx.new(|cx| browse::Browse::new(plugins.clone(), cache.clone(), cx));
+        let menu = menu::init(store.clone(), main.clone(), plugins.clone(), cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut jobs = browser::queue();
@@ -192,6 +195,8 @@ impl LnApp {
             cx.subscribe_in(&library, window, |this, _, ev: &ReadChapter, window, cx| this.read_stored(ev, window, cx)),
             cx.subscribe_in(&library, window, |this, _, _: &library::GoBrowse, _, cx| this.go(Screen::Browse, cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenNovel, window, cx| this.open_novel(&ev.source, &ev.path, window, cx)),
+            cx.subscribe_in(&menu, window, |this, _, ev: &OpenNovel, window, cx| this.open_novel(&ev.source, &ev.path, window, cx)),
+            cx.subscribe_in(&menu, window, |this, _, ev: &ReadChapter, window, cx| this.read_stored(ev, window, cx)),
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&plugins, |_, _, cx| cx.notify()),
             cx.observe(&main, |_, _, cx| cx.notify()),
@@ -210,6 +215,7 @@ impl LnApp {
             closing: None,
             panel_moves: 0,
             reader: None,
+            menu,
             pin_menu: None,
             side_moves: Default::default(),
             icons: Covers::default(),
@@ -242,6 +248,7 @@ impl LnApp {
 
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
+        self.menu.update(cx, |m, cx| m.close(cx));
         self.pin_menu = None;
         self.close_novel(cx);
         self.library.update(cx, |l, cx| l.show(screen == Screen::Updates, screen == Screen::History, cx));
@@ -612,13 +619,26 @@ impl Render for LnApp {
             .on_action(cx.listener(|this, _: &crate::ShowSettings, _, cx| this.go(Screen::Settings, cx)))
             .on_action(cx.listener(|this, _: &crate::Search, window, cx| this.open_palette(window, cx)))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.close_novel(cx);
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                if this.menu.read(cx).is_open() {
+                    cx.stop_propagation();
+                    this.menu.update(cx, |m, cx| m.close(cx));
+                } else if this.pin_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if let Some(novel) = this.novel.as_ref().map(|(v, _)| v.clone()) {
+                    cx.stop_propagation();
+                    if !novel.update(cx, |n, cx| n.close_overlay(cx)) {
+                        this.close_novel(cx);
+                    }
                 }
             }))
             .child(self.sidebar(cx))
             .child(div().flex_1().min_w_0().h_full().child(screen))
             .children(panel)
+            .child(self.menu.clone())
             .children(self.palette(cx))
             .into_any_element()
     }
