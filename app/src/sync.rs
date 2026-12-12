@@ -1003,7 +1003,12 @@ pub fn run(store: Entity<Store>, cx: &mut App) {
                     s.apply_sync(&reply, if reply.full_requested { 0 } else { reply.cursor }, Some(&categories), cx)
                 });
             }
-            Ok(taken + v1_pass(&store, &mut cfg, cx).await?)
+            // The old file can't fail the sync.
+            taken += v1_pass(&store, &mut cfg, cx).await.unwrap_or_else(|e| {
+                eprintln!("sync: old library file: {e}");
+                0
+            });
+            Ok(taken)
         }
         .await;
         if store.update(cx, |s, cx| s.finish_sync(result, cx)) {
