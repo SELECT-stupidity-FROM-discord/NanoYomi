@@ -1,5 +1,6 @@
 //! Everything downloaded, as covers: only series with chapters on disk, and only those chapters inside.
 
+use crate::migrate::chapter_number;
 use crate::covers::{CARD_H, CARD_W, Covers, Fetch, cover, grid};
 use crate::images::ImageCache;
 use crate::registry::Registry;
@@ -88,7 +89,8 @@ impl Saved {
             (_, Some(s)) => s.manga.clone(),
             _ => json!({ "title": title, "url": format!("local:{}/{}", found.source_dir, title) }),
         };
-        let known = found.saved["chapters"].as_array().cloned().unwrap_or_default().into_iter().chain(from_library.map(|s| (*s.chapters).clone()).unwrap_or_default());
+        let listed = from_library.map(|s| (*s.chapters).clone()).unwrap_or_default();
+        let known = found.saved["chapters"].as_array().cloned().unwrap_or_default().into_iter().chain(listed.iter().cloned());
         let mut have = std::collections::HashSet::new();
         let mut chapters: Vec<Value> = known
             .filter(|c| {
@@ -99,6 +101,7 @@ impl Saved {
         let mut rest: Vec<&String> = found.names.iter().filter(|n| !have.contains(*n)).collect();
         rest.sort();
         chapters.extend(rest.into_iter().map(|n| json!({ "name": n, "url": format!("local:{}/{}/{}", found.source_dir, title, n), "scanlator": "" })));
+        newest_first(&mut chapters, &listed);
         Row { source, manga, chapters }
     }
 
@@ -166,4 +169,26 @@ impl Render for Saved {
                 .flex_1(),
             )
     }
+}
+
+fn newest_first(chapters: &mut [Value], listed: &[Value]) {
+    let place = |c: &Value| listed.iter().position(|l| l["url"] == c["url"]);
+    if listed.len() > chapters.len() && chapters.iter().all(|c| place(c).is_some()) {
+        chapters.sort_by_cached_key(place);
+    } else {
+        chapters.sort_by(|a, b| chapter_number(b).partial_cmp(&chapter_number(a)).unwrap_or(std::cmp::Ordering::Equal));
+    }
+}
+
+#[test]
+fn downloads_list_newest_first_whatever_order_they_arrived_in() {
+    let ch = |n: u32| json!({ "url": format!("/c{n}"), "name": format!("Chapter {n}") });
+    let urls = |list: &[Value]| list.iter().map(|c| c["url"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let mut got = vec![ch(41), ch(45), ch(42), ch(50)];
+    let copy = got.clone();
+    newest_first(&mut got, &copy);
+    assert_eq!(urls(&got), ["/c50", "/c45", "/c42", "/c41"]);
+    let mut got = vec![ch(9), ch(1)];
+    newest_first(&mut got, &[ch(1), ch(10), ch(9)]);
+    assert_eq!(urls(&got), ["/c1", "/c9"]);
 }

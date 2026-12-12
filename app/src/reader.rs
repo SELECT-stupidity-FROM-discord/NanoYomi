@@ -13,9 +13,11 @@ use gpui::{
     uniform_list,
 };
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,10 @@ pub struct Reader {
     decoded_zoom: f32,
     stale: HashSet<usize>,
     zoom_gen: u64,
+    /// Shown under the chapter name when opening it in the browser failed. Cleared on the next chapter.
+    notice: Option<SharedString>,
+    /// Where the toolbar's right edge was last drawn, so the key hints can wrap in the room beside it.
+    bar_right: Rc<Cell<f32>>,
 }
 
 impl EventEmitter<ReaderEvent> for Reader {}
@@ -132,6 +138,8 @@ impl Reader {
             viewport: crate::titlebar::viewport(window),
             scale: window.scale_factor(),
             status: "".into(),
+            notice: None,
+            bar_right: Rc::default(),
             focus,
             chrome: false,
             chrome_until: Instant::now(),
@@ -284,6 +292,7 @@ impl Reader {
 
     /// `usize::MAX` opens the chapter at its last page.
     fn open_chapter(&mut self, index: usize, start: usize, cx: &mut Context<Self>) {
+        self.notice = None;
         self.release_all(None, cx);
         self.chapter = index;
         self.pages.clear();
@@ -343,6 +352,35 @@ impl Reader {
         if self.chapter + 1 < self.chapters.len() {
             self.open_chapter(self.chapter + 1, 0, cx);
         }
+    }
+
+    /// Opens this chapter's page on the source's site, for its comments. The extension builds the link.
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        // A removed extension can't build the link, and a downloaded-only chapter may have no url to build it from.
+        let chapter = self.chapters.get(self.chapter).filter(|c| c["url"].as_str().is_some_and(|u| !u.is_empty())).cloned();
+        let Some(chapter) = chapter.filter(|_| self.source.installed) else {
+            self.notice = Some("No link for this chapter".into());
+            self.show_chrome(Duration::from_secs(5), cx);
+            cx.notify();
+            return;
+        };
+        let source = self.source.clone();
+        cx.spawn(async move |this, cx| {
+            let result = source.call(cx, "chapterUrl", json!({ "chapter": chapter })).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(v) if v.as_str().is_some_and(|u| u.starts_with("http")) => {
+                        this.notice = None;
+                        return cx.open_url(v.as_str().unwrap_or_default());
+                    }
+                    Ok(_) => this.notice = Some("No link for this chapter".into()),
+                    Err(e) => this.notice = Some(format!("Couldn't open in browser: {e}").into()),
+                }
+                this.show_chrome(Duration::from_secs(5), cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn next_chapter(&mut self, cx: &mut Context<Self>) {
@@ -841,6 +879,7 @@ impl Reader {
             (_, "v") => self.toggle_mode(window, cx),
             (_, "g") if self.mode == Mode::Vertical || self.double_page => self.cycle_page_gap(cx),
             (_, "f") => window.toggle_fullscreen(),
+            (_, "b") => self.open_in_browser(cx),
             (Mode::Paged, "d") => self.set_double_page(!self.double_page, window, cx),
             (Mode::Paged, "right") if ev.keystroke.modifiers.shift => self.step_single(self.forward(), window, cx),
             (Mode::Paged, "left") if ev.keystroke.modifiers.shift => self.step_single(-self.forward(), window, cx),
@@ -1167,9 +1206,9 @@ impl Render for Reader {
             format!("p.{} / {}", self.page + 1, len)
         };
         let keys = match self.mode {
-            Mode::Paged if self.double_page => "← → turn · + − zoom · D double · G gap · V mode · F fullscreen · esc close",
-            Mode::Paged => "← → turn · + − zoom · D double · V mode · F fullscreen · esc close",
-            Mode::Vertical => "↑ ↓ scroll · ← → chapter · + − zoom · G gap · V mode · F fullscreen · esc close",
+            Mode::Paged if self.double_page => "← → turn · + − zoom · D double · G gap · V mode · F fullscreen · B browser · esc close",
+            Mode::Paged => "← → turn · + − zoom · D double · V mode · F fullscreen · B browser · esc close",
+            Mode::Vertical => "↑ ↓ scroll · ← → chapter · + − zoom · G gap · V mode · F fullscreen · B browser · esc close",
         };
         let entity = cx.entity().downgrade();
         let wheel = canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -1265,12 +1304,42 @@ impl Render for Reader {
                 this.extend_chrome(cx)
             }
         };
-        root.child(corner("info").on_hover(cx.listener(hover)).left(crate::u(28.)).max_w(crate::u(320.)).child(div().text_color(rgb(TEXT)).child(position)).child(div().truncate().child(chapter)))
-            .child(corner("keys").on_hover(cx.listener(hover)).right(crate::u(28.)).child(keys))
+        // The hints sit right of the centred toolbar and wrap to fit beside it, or hide when there's no room.
+        let keys_room = {
+            let bar_right = self.bar_right.get();
+            let room = window.viewport_size().width - crate::u(28.) - crate::u(16.) - px(bar_right);
+            (bar_right == 0. || room >= crate::u(90.)).then_some(if bar_right == 0. { crate::u(480.) } else { room })
+        };
+        root.child(corner("info").on_hover(cx.listener(hover)).left(crate::u(28.)).max_w(crate::u(320.)).child(div().text_color(rgb(TEXT)).child(position)).child(div().truncate().child(chapter)).children(self.notice.clone().map(|n| div().text_color(rgb(crate::ACCENT_TEXT)).child(n))))
+            .when_some(keys_room, |d, room| {
+                // Each hint keeps its dot, so a wrapped line still reads as a list of separate keys.
+                let parts: Vec<&str> = keys.split(" · ").collect();
+                let last = parts.len().saturating_sub(1);
+                let hints = parts.into_iter().enumerate().map(move |(i, k)| div().flex_none().child(if i < last { format!("{k} ·") } else { k.to_string() }));
+                d.child(corner("keys").on_hover(cx.listener(hover)).right(crate::u(28.)).max_w(room).flex_row().flex_wrap().justify_end().gap_x(crate::u(6.)).children(hints))
+            })
             .child(
                 div().absolute().bottom(crate::u(24.)).left_0().right_0().flex().justify_center().child(
                     div()
                         .id("bar")
+                        .relative()
+                        .child({
+                            let bar_right = self.bar_right.clone();
+                            canvas(
+                                move |b, window, _| {
+                                    let right = f32::from(b.origin.x + b.size.width);
+                                    if bar_right.replace(right) != right {
+                                        // The hints were laid out for the old width. A refresh while drawing is ignored, so ask for the next frame.
+                                        window.on_next_frame(|window, _| window.refresh());
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                        })
                         .on_hover(cx.listener(hover))
                         .flex()
                         .items_center()

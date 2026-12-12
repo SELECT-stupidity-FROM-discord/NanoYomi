@@ -279,9 +279,9 @@ impl SeriesMenu {
             .into_iter()
             .filter(|_| in_library)
             .map(|c| {
-                let (order, on) = (c.order, mine.contains(&c.order));
+                let (id, on) = (c.id, mine.contains(&c.id));
                 div()
-                    .id(("menu-category", order as usize))
+                    .id(("menu-category", id as usize))
                     .px(u(12.))
                     .py(u(7.))
                     .flex()
@@ -305,9 +305,9 @@ impl SeriesMenu {
                     )
                     .child(div().flex_1().min_w_0().truncate().child(c.name))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.edit(cx, |s| match s.categories.iter().position(|o| *o == order) {
+                        this.edit(cx, |s| match s.categories.iter().position(|o| *o == id) {
                             Some(i) => _ = s.categories.remove(i),
-                            None => s.categories.push(order),
+                            None => s.categories.push(id),
                         })
                     }))
                     .into_any_element()

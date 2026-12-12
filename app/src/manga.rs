@@ -251,15 +251,17 @@ impl MangaView {
 
     /// Saves details, chapters and the filter to the series' record. `force` creates the record.
     fn save(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut crate::store::Series)) {
-        let (source, manga, chapters, hidden, chosen) =
-            (self.source.clone(), self.manga.clone(), self.chapters.clone(), self.hidden.clone(), self.chosen);
+        let (source, manga, chapters, hidden, chosen, local) =
+            (self.source.clone(), self.manga.clone(), self.chapters.clone(), self.hidden.clone(), self.chosen, self.local);
         self.store.update(cx, |store, cx| {
             if store.get(&source.id, manga["url"].as_str().unwrap_or_default()).is_some() {
                 store.update(&source.id, &source.name, &manga, cx, |s| {
                     s.manga = manga.clone();
-                    s.chapters = chapters;
-                    s.hidden_scanlators = hidden;
-                    s.scanlators_chosen = chosen;
+                    if !local || s.chapters.is_empty() {
+                        s.chapters = chapters;
+                        s.hidden_scanlators = hidden;
+                        s.scanlators_chosen = chosen;
+                    }
                     f(s);
                 });
             }
@@ -297,6 +299,26 @@ impl MangaView {
 
     fn title(&self) -> String {
         self.manga["title"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// Opens the series' page on the source's site in the default browser. The extension builds the link.
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        let (source, manga) = (self.source.clone(), self.manga.clone());
+        cx.spawn(async move |this, cx| {
+            let result = source.call(cx, "mangaUrl", json!({ "manga": manga })).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(v) if v.as_str().is_some_and(|u| u.starts_with("http")) => cx.open_url(v.as_str().unwrap_or_default()),
+                Ok(_) => {
+                    this.status = "The source didn't give a link for this series".into();
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status = e.into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_downloaded(&mut self, cx: &mut Context<Self>) {
@@ -509,7 +531,7 @@ impl MangaView {
     fn categories_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let all = self.store.read(cx).categories();
         let mine = self.store.read(cx).get(&self.source.id, self.url()).map(|s| s.categories.clone()).unwrap_or_default();
-        let names: Vec<String> = all.iter().filter(|c| mine.contains(&c.order)).map(|c| c.name.clone()).collect();
+        let names: Vec<String> = all.iter().filter(|c| mine.contains(&c.id)).map(|c| c.name.clone()).collect();
         let label = match names.len() {
             0 => "No category".to_string(),
             1 => names[0].clone(),
@@ -524,10 +546,10 @@ impl MangaView {
             }
         }));
         let rows = all.into_iter().map(|c| {
-            let on = mine.contains(&c.order);
-            let order = c.order;
+            let on = mine.contains(&c.id);
+            let id = c.id;
             div()
-                .id(("category", order as usize))
+                .id(("category", id as usize))
                 .px(u(12.))
                 .py(u(8.))
                 .flex()
@@ -551,10 +573,10 @@ impl MangaView {
                 .child(div().flex_1().min_w_0().truncate().text_size(u(13.)).child(c.name))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.edit(cx, |s| {
-                        if let Some(i) = s.categories.iter().position(|o| *o == order) {
+                        if let Some(i) = s.categories.iter().position(|o| *o == id) {
                             s.categories.remove(i);
                         } else {
-                            s.categories.push(order);
+                            s.categories.push(id);
                         }
                     })
                 }))
@@ -1229,7 +1251,10 @@ impl MangaView {
                                         .on_click(cx.listener(|this, _, _, cx| this.open_tracking(cx))),
                                 )
                             })
-                            .when(installed && has_saved, |d| d.child(pill("migrate", "Migrate", false).on_click(cx.listener(|_, _, _, cx| cx.emit(MangaEvent::Migrate))))),
+                            .when(installed && has_saved, |d| d.child(pill("migrate", "Migrate", false).on_click(cx.listener(|_, _, _, cx| cx.emit(MangaEvent::Migrate)))))
+                            .when(self.source.installed && !self.local, |d| {
+                                d.child(pill("browser", "Open in browser", false).on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))))
+                            }),
             )
             .child(self.tracker_links(cx))
             .when(!self.desc_blocks.is_empty(), |d| {
