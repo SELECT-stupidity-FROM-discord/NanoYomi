@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod arc_vec {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -91,6 +91,11 @@ impl Novel {
 
     pub fn is_read(&self, chapter_path: &str) -> bool {
         self.marks.get(chapter_path) == Some(&true)
+    }
+
+    /// Read flags, oldest first.
+    pub fn read_flags(&self) -> Vec<bool> {
+        self.chapters.iter().map(|c| self.marks.get(&c.path) == Some(&true)).collect()
     }
 
     /// Matches manga's `Series::stats_of`.
@@ -265,6 +270,8 @@ pub struct LnStore {
     data: Data,
     saving: bool,
     dirty: bool,
+    library_undo: Vec<Novel>,
+    library_undo_at: Instant,
     history_undo: Vec<HistoryEntry>,
     history_undo_gen: u64,
 }
@@ -287,6 +294,8 @@ impl LnStore {
             data,
             saving: false,
             dirty: false,
+            library_undo: vec![],
+            library_undo_at: Instant::now(),
             history_undo: vec![],
             history_undo_gen: 0,
         }
@@ -359,10 +368,60 @@ impl LnStore {
     }
 
     pub fn set_in_library(&mut self, source: &str, path: &str, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            return self.remove_from_library(source, path, cx);
+        }
         self.edit(source, path, cx, |n| {
-            n.in_library = on;
-            n.added_at = if on { now_ms() } else { 0 };
+            n.in_library = true;
+            n.added_at = now_ms();
         });
+    }
+
+    pub fn library_undo(&self) -> &[Novel] {
+        &self.library_undo
+    }
+
+    pub fn remove_from_library(&mut self, source: &str, path: &str, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let removed = self.data.novels.iter_mut().find(|n| n.source == source && n.path == path && n.in_library).map(|n| {
+            let old = n.clone();
+            n.in_library = false;
+            n.added_at = now;
+            old
+        });
+        let Some(old) = removed else { return };
+        self.data.novels.retain(Novel::kept);
+        self.library_undo.push(old);
+        let stamp = Instant::now();
+        self.library_undo_at = stamp;
+        self.save_soon(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.library_undo_at == stamp {
+                    s.dismiss_library_undo(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn undo_library_removal(&mut self, cx: &mut Context<Self>) {
+        let removed = std::mem::take(&mut self.library_undo);
+        if removed.is_empty() {
+            return;
+        }
+        restore_removed(&mut self.data.novels, removed);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_library_undo(&mut self, cx: &mut Context<Self>) {
+        if !self.library_undo.is_empty() {
+            self.library_undo.clear();
+            cx.notify();
+        }
     }
 
     pub fn history_undo(&self) -> &[HistoryEntry] {
@@ -561,6 +620,18 @@ pub(crate) fn restore_progress_entries(novels: &mut Vec<Novel>, saved: Vec<Histo
     }
 }
 
+pub(crate) fn restore_removed(novels: &mut Vec<Novel>, removed: Vec<Novel>) {
+    for old in removed {
+        match novels.iter_mut().find(|n| n.source == old.source && n.path == old.path) {
+            Some(n) => {
+                n.in_library = true;
+                n.added_at = old.added_at;
+            }
+            None => novels.push(old),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +713,19 @@ mod tests {
         assert_eq!(list[0].progress.as_ref().unwrap().chapter, "c1");
         assert_eq!(list[0].chapter_progress.get("c1"), Some(&0.3));
         assert_eq!(list[0].history_cleared_at, 0);
+    }
+
+    #[test]
+    fn undoing_a_library_removal_brings_the_novel_back() {
+        let mut old = novel(&["c1"]);
+        old.in_library = true;
+        old.added_at = 42;
+        let mut kept = vec![old.clone()];
+        kept[0].in_library = false;
+        restore_removed(&mut kept, vec![old.clone()]);
+        assert!(kept.len() == 1 && kept[0].in_library && kept[0].added_at == 42);
+        let mut dropped = vec![];
+        restore_removed(&mut dropped, vec![old]);
+        assert!(dropped.len() == 1 && dropped[0].in_library);
     }
 }
