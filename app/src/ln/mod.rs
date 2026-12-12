@@ -16,9 +16,9 @@ pub mod text;
 
 use crate::covers::{CARD_H, CARD_W, Covers, Fetch, cover};
 use crate::images::ImageCache;
-use crate::sidebar::{Dragged, NARROW, Tip, WIDE, item, ja, label};
+use crate::sidebar::{Dragged, NARROW, Reflow, Tip, WIDE, item, ja, label};
 use crate::store::Store;
-use crate::{ACCENT, ACCENT_TEXT, CJK, FAINT, HOVER, LINE, MUTED, RULE, TEXT, u};
+use crate::{ACCENT, ACCENT_TEXT, CJK, FAINT, HOVER, LINE, MUTED, PANEL_BG, RULE, SURFACE, TEXT, u};
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, prelude::FluentBuilder, rgb,
@@ -135,6 +135,8 @@ pub struct LnApp {
     closing: Option<Entity<novel::NovelView>>,
     panel_moves: usize,
     reader: Option<(Entity<reader::LnReader>, Subscription)>,
+    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    side_moves: Reflow,
     icons: Covers,
     sidebar_moves: usize,
     was_narrow: Option<bool>,
@@ -190,10 +192,34 @@ impl LnApp {
             cx.subscribe_in(&library, window, |this, _, ev: &ReadChapter, window, cx| this.read_stored(ev, window, cx)),
             cx.subscribe_in(&library, window, |this, _, _: &library::GoBrowse, _, cx| this.go(Screen::Browse, cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenNovel, window, cx| this.open_novel(&ev.source, &ev.path, window, cx)),
+            cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&plugins, |_, _, cx| cx.notify()),
             cx.observe(&main, |_, _, cx| cx.notify()),
         ];
-        LnApp { store, plugins, main, cache, screen: Screen::Library, library, browse, catalog: None, settings: None, novel: None, closing: None, panel_moves: 0, reader: None, icons: Covers::default(), browsers: Default::default(), sidebar_moves: 0, was_narrow: None, palette: None, focus, _subs: subs }
+        LnApp {
+            store,
+            plugins,
+            main,
+            cache,
+            screen: Screen::Library,
+            library,
+            browse,
+            catalog: None,
+            settings: None,
+            novel: None,
+            closing: None,
+            panel_moves: 0,
+            reader: None,
+            pin_menu: None,
+            side_moves: Default::default(),
+            icons: Covers::default(),
+            browsers: Default::default(),
+            sidebar_moves: 0,
+            was_narrow: None,
+            palette: None,
+            focus,
+            _subs: subs,
+        }
     }
 
     fn close_novel(&mut self, cx: &mut Context<Self>) {
@@ -216,6 +242,7 @@ impl LnApp {
 
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
+        self.pin_menu = None;
         self.close_novel(cx);
         self.library.update(cx, |l, cx| l.show(screen == Screen::Updates, screen == Screen::History, cx));
         match screen {
@@ -273,6 +300,31 @@ impl LnApp {
         cx.notify();
     }
 
+    fn pin_menu(&self, id: String, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let text = if self.store.read(cx).prefs().pinned.contains(&id) { "Unpin" } else { "Pin to top" };
+        let toggle = div().id("ln-pin-toggle").px(u(12.)).py(u(7.)).rounded(u(6.)).text_size(u(13.)).cursor_pointer().hover(|s| s.bg(rgb(HOVER))).child(text);
+        let menu = div()
+            .id("ln-pin-menu")
+            .occlude()
+            .w(u(150.))
+            .p(u(5.))
+            .rounded(u(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SURFACE))
+            .shadow_lg()
+            .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
+                this.pin_menu = None;
+                this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.toggle_pin(&id)));
+                cx.notify();
+            })))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.pin_menu = None;
+                cx.notify();
+            }));
+        gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(u(8.)).child(menu)).with_priority(2).into_any_element()
+    }
+
     fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.main.read(cx).prefs().sidebar_collapsed;
         // ⌘\ changes the pref from the window, so the slide starts here.
@@ -282,16 +334,33 @@ impl LnApp {
         self.was_narrow = Some(narrow);
         let browsing = self.screen == Screen::Browse;
         let current = self.browse.read(cx).source_id().map(str::to_string);
-        let order = self.store.read(cx).prefs().source_order.clone();
+        let (order, pins) = {
+            let p = self.store.read(cx).prefs();
+            (p.source_order.clone(), p.pinned.clone())
+        };
         let mut installed = self.plugins.read(cx).installed.clone();
-        // Sources you haven't placed keep their order, after the ones you have.
-        installed.sort_by_key(|e| order.iter().position(|o| *o == e.id).unwrap_or(usize::MAX));
+        // Pinned first, then your order.
+        installed.sort_by_key(|e| (!pins.contains(&e.id), order.iter().position(|o| *o == e.id).unwrap_or(usize::MAX)));
         let nav = |screen: Screen, jp: &'static str, en: &'static str, cx: &mut Context<Self>| {
             let on = self.screen == screen;
             item(en, ja(jp, on, narrow), en.into(), on, narrow).on_click(cx.listener(move |this, _, _, cx| this.go(screen, cx)))
         };
         let ids: Vec<String> = installed.iter().map(|e| e.id.clone()).collect();
-        let rows: Vec<_> = installed
+        let pinned = installed.iter().filter(|e| pins.contains(&e.id)).count();
+        let divided = pinned > 0 && pinned < installed.len();
+        let divider_h = if narrow { 13. } else { 34. };
+        let mut y = 0.;
+        let mut at = vec![];
+        for (i, id) in ids.iter().enumerate() {
+            if divided && i == pinned {
+                at.push((String::new(), y));
+                y += divider_h + 2.;
+            }
+            at.push((id.clone(), y));
+            y += 34.;
+        }
+        self.side_moves.step(&pins, at);
+        let mut rows: Vec<AnyElement> = installed
             .iter()
             .map(|e| {
                 let on = browsing && current.as_deref() == Some(e.id.as_str());
@@ -332,13 +401,14 @@ impl LnApp {
                 let name: SharedString = if lang.is_empty() || lang == "English" || lang == "all" { e.name.clone() } else { format!("{} · {lang}", e.name) }.into();
                 let id = e.id.clone();
                 let (grab, target, line, here, all) = (e.id.clone(), e.id.clone(), ids.clone(), e.id.clone(), ids.clone());
+                let (pin, menu_id) = (pins.contains(&e.id), e.id.clone());
                 item(SharedString::from(format!("side-{}", e.id)), short, name.clone(), on, narrow)
                     .group("source-row")
                     .when(!narrow, |d| d.child(crate::sidebar::grip()))
-                    .on_drag(Dragged(grab, false), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
+                    .on_drag(Dragged(grab, pin), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
                     .drag_over::<Dragged>(move |d, from, _, _| {
                         let at = |id: &str| line.iter().position(|i| i == id);
-                        if from.0 == here {
+                        if from.0 == here || from.1 != pin {
                             d
                         } else if at(&from.0) < at(&here) {
                             d.border_b_2().border_color(rgb(ACCENT))
@@ -347,6 +417,9 @@ impl LnApp {
                         }
                     })
                     .on_drop(cx.listener(move |this, from: &Dragged, _, cx| {
+                        if from.1 != pin {
+                            return;
+                        }
                         let mut ids = all.clone();
                         let (Some(a), Some(b)) = (ids.iter().position(|i| *i == from.0), ids.iter().position(|i| *i == target)) else { return };
                         let moved = ids.remove(a);
@@ -357,8 +430,25 @@ impl LnApp {
                         this.go(Screen::Browse, cx);
                         this.browse.update(cx, |b, cx| b.select(&id, cx));
                     }))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.pin_menu = Some((menu_id.clone(), ev.position));
+                        cx.notify();
+                    }))
+                    .into_any_element()
             })
             .collect();
+        rows = rows.into_iter().zip(&ids).map(|(row, id)| self.side_moves.slide(id, id, PANEL_BG, row)).collect();
+        if divided {
+            let divider = div().flex_none().h(u(divider_h)).map(|d| {
+                if narrow {
+                    d.flex().items_center().px(u(10.)).child(div().w_full().h(gpui::px(1.)).bg(rgb(RULE)))
+                } else {
+                    d.pt(u(12.)).child(label("SOURCES"))
+                }
+            });
+            rows.insert(pinned, self.side_moves.slide("", "", PANEL_BG, divider.into_any_element()));
+        }
+        let pin_menu = self.pin_menu.clone().map(|(id, at)| self.pin_menu(id, at, cx));
         let search = div()
             .id("ln-side-search")
             .flex_none()
@@ -426,7 +516,7 @@ impl LnApp {
             .flex_none()
             .overflow_hidden()
             .h_full()
-            .bg(rgb(0x11100E))
+            .bg(rgb(PANEL_BG))
             .border_r_1()
             .border_color(rgb(RULE))
             .flex()
@@ -455,7 +545,7 @@ impl LnApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .when(!narrow, |d| d.child(label("SOURCES")))
+                    .when(!narrow, |d| d.child(label(if pinned > 0 { "PINNED" } else { "SOURCES" })))
                     .child(div().id("ln-sources").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(u(2.)).children(rows))
                     .into_any_element()
             })
@@ -468,6 +558,7 @@ impl LnApp {
                     .child(nav(Screen::Settings, "設定", "Settings", cx))
                     .child(item("ln-mode", ja("切替", false, narrow), "Switch to Manga".into(), false, narrow).on_click(cx.listener(|_, _, _, cx| cx.emit(SwitchMode)))),
             )
+            .children(pin_menu)
             .with_animation(("ln-sidebar", self.sidebar_moves), Animation::new(crate::SLIDE).with_easing(gpui::ease_out_quint()), move |d, t| {
                 let w = from + (to - from) * t;
                 crate::set_sidebar_width(w);
@@ -497,7 +588,7 @@ impl Render for LnApp {
                 .overflow_hidden()
                 .border_l_1()
                 .border_color(rgb(RULE))
-                .bg(rgb(0x11100E))
+                .bg(rgb(PANEL_BG))
                 // Fixed width, so it slides in whole instead of rewrapping.
                 .child(div().absolute().top_0().bottom_0().right_0().w(u(crate::manga::PANEL)).child(view))
                 .with_animation(("ln-panel", self.panel_moves), Animation::new(crate::SLIDE).with_easing(gpui::ease_out_quint()), move |d, t| {

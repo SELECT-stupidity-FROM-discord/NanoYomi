@@ -7,7 +7,7 @@ use crate::covers::{Covers, Fetch, grid};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput};
 use crate::segmented::Segmented;
-use crate::{ACCENT_TEXT, FAINT, MUTED, RULE, SURFACE, heading, u};
+use crate::{ACCENT, ACCENT_TEXT, BG, FAINT, HOVER, MUTED, RULE, SURFACE, heading, u};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img, list, prelude::FluentBuilder, rgb,
@@ -52,6 +52,10 @@ pub struct Catalog {
     cols: usize,
     card_w: f32,
     lang: Option<String>,
+    data_gen: u64,
+    top_langs: Vec<String>,
+    built_list: Option<(u64, String, Option<String>)>,
+    moves: crate::sidebar::Reflow,
     _subs: Vec<Subscription>,
 }
 
@@ -64,8 +68,14 @@ impl Catalog {
             i
         });
         let subs = vec![
-            cx.observe(&plugins, |_, _, cx| cx.notify()),
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&plugins, |this, _, cx| {
+                this.data_gen += 1;
+                cx.notify();
+            }),
+            cx.observe(&store, |this, _, cx| {
+                this.data_gen += 1;
+                cx.notify();
+            }),
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&repo_input, |this, _, _: &InputEvent, cx| this.add_repo(cx)),
         ];
@@ -88,6 +98,10 @@ impl Catalog {
             cols: 1,
             card_w: CARD_MIN,
             lang: None,
+            data_gen: 0,
+            top_langs: vec![],
+            built_list: None,
+            moves: Default::default(),
             _subs: subs,
         }
     }
@@ -208,12 +222,27 @@ impl Catalog {
                 }))
             }
         });
+        let pinned = self.store.read(cx).prefs().pinned.contains(&e.id);
+        let id_pin = e.id.clone();
+        let pin = div()
+            .id(SharedString::from(format!("ln-pin-{}", e.id)))
+            .flex_none()
+            .size(u(30.))
+            .rounded(u(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(gpui::svg().path("icons/pin.svg").size(u(16.)).text_color(rgb(if pinned { ACCENT } else { FAINT })))
+            .tooltip(move |_, cx| cx.new(|_| crate::Tip(if pinned { "Unpin" } else { "Pin to top" }.into())).into())
+            .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.toggle_pin(&id_pin)))));
         let id = e.id.clone();
         let remove = small_button(SharedString::from(format!("rm-{}", e.id)), "Remove", false).on_click(cx.listener(move |this, _, _, cx| {
             let id = id.clone();
             this.plugins.update(cx, |p, cx| p.uninstall(&id, cx))
         }));
-        div()
+        let body = div()
             .w_full()
             .px(u(PAD))
             .child(
@@ -236,9 +265,11 @@ impl Catalog {
                         ),
                     )
                     .children(update)
+                    .child(pin)
                     .child(remove),
             )
-            .into_any_element()
+            .into_any_element();
+        self.moves.slide(&e.id, &e.id, BG, body)
     }
 
     fn card(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -345,30 +376,42 @@ impl Render for Catalog {
             self.list.remeasure();
         }
         let query = self.search.read(cx).text.trim().to_lowercase();
-        let p = self.plugins.read(cx);
-        let lang = self.lang.clone();
-        let matches = |e: &Entry| (query.is_empty() || e.name.to_lowercase().contains(&query) || e.site.to_lowercase().contains(&query)) && lang.as_ref().is_none_or(|l| e.lang == *l);
-        let mut installed: Vec<Entry> = p.installed.iter().filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query)).cloned().collect();
-        installed.sort_by_key(|e| e.name.to_lowercase());
-        let mut available: Vec<Entry> = p.index.iter().filter(|e| !p.is_installed(&e.id) && matches(e)).cloned().collect();
-        available.sort_by_key(|e| e.name.to_lowercase());
-        (self.cols, self.card_w) = grid(crate::content_width(window), PAD, GAP, CARD_MIN);
-
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for e in &p.index {
-            *counts.entry(e.lang.as_str()).or_default() += 1;
+        let list_key = (self.data_gen, query, self.lang.clone());
+        if self.built_list.as_ref() != Some(&list_key) {
+            let query = &list_key.1;
+            let lang = &list_key.2;
+            let p = self.plugins.read(cx);
+            let prefs = self.store.read(cx).prefs();
+            let matches = |e: &Entry| (query.is_empty() || e.name.to_lowercase().contains(query) || e.site.to_lowercase().contains(query)) && lang.as_ref().is_none_or(|l| e.lang == *l);
+            let mut installed: Vec<Entry> = p.installed.iter().filter(|e| query.is_empty() || e.name.to_lowercase().contains(query)).cloned().collect();
+            let pins = &prefs.pinned;
+            let order = &prefs.source_order;
+            installed.sort_by_key(|e| (!pins.contains(&e.id), order.iter().position(|id| *id == e.id).unwrap_or(usize::MAX), e.name.to_lowercase()));
+            let mut available: Vec<Entry> = p.index.iter().filter(|e| !p.is_installed(&e.id) && matches(e)).cloned().collect();
+            available.sort_by_key(|e| e.name.to_lowercase());
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for e in &p.index {
+                *counts.entry(e.lang.as_str()).or_default() += 1;
+            }
+            let mut top: Vec<(&str, usize)> = counts.into_iter().collect();
+            top.sort_by_key(|(l, n)| (*l != "English", std::cmp::Reverse(*n), *l));
+            self.top_langs = top.into_iter().take(12).map(|(l, _)| l.to_string()).collect();
+            self.installed = installed;
+            self.available = available;
+            self.built_list = Some(list_key);
         }
-        let mut top: Vec<(&str, usize)> = counts.into_iter().collect();
-        top.sort_by_key(|(l, n)| (*l != "English", std::cmp::Reverse(*n), *l));
-        let top: Vec<String> = top.into_iter().take(12).map(|(l, _)| l.to_string()).collect();
+        let at: Vec<(String, f32)> = self.installed.iter().enumerate().map(|(i, e)| (e.id.clone(), i as f32 * 73.)).collect();
+        self.moves.step(&self.store.read(cx).prefs().pinned, at);
+        (self.cols, self.card_w) = grid(crate::content_width(window), PAD, GAP, CARD_MIN);
+        let lang = self.lang.clone();
+        let top = self.top_langs.clone();
 
+        let p = self.plugins.read(cx);
         let note: SharedString = if p.loading {
             "loading the plugin list…".into()
         } else {
             format!("{} installed · {} in {} repos", p.installed.len(), p.index.len(), self.store.read(cx).prefs().repos.len()).replace("1 repos", "1 repo").into()
         };
-        self.installed = installed;
-        self.available = available;
 
         let mut items = vec![];
         if !self.installed.is_empty() {
