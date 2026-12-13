@@ -1,0 +1,274 @@
+package suwayomi:extension@0.1.0;
+
+interface http {
+  record request {
+    method: string,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: option<list<u8>>,
+  }
+
+  record response {
+    code: u16,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  send: func(request: request) -> result<response, string>;
+}
+
+interface source {
+  record fetched {
+    content-type: string,
+    body: list<u8>,
+  }
+
+  configure: func(descriptor: string) -> result<_, string>;
+  manifest: func() -> string;
+  call: func(source-id: s64, call: string) -> result<string, string>;
+  fetch-image: func(source-id: s64, page: string) -> result<fetched, string>;
+  fetch-thumbnail: func(source-id: s64, url: string) -> result<fetched, string>;
+}
+
+interface types {
+  enum update-strategy {
+    always-update,
+    only-fetch-once,
+  }
+
+  enum tri-state {
+    ignore,
+    %include,
+    exclude,
+  }
+
+  record s-manga {
+    url: string,
+    title: option<string>,
+    thumbnail-url: option<string>,
+    artist: option<string>,
+    author: option<string>,
+    description: option<string>,
+    genre: option<string>,
+    status: s32,
+    update-strategy: update-strategy,
+    initialized: bool,
+    memo: option<string>,
+  }
+
+  record s-chapter {
+    url: string,
+    name: string,
+    chapter-number: f32,
+    scanlator: option<string>,
+    date-upload: s64,
+    memo: option<string>,
+  }
+
+  record page {
+    index: s32,
+    url: string,
+    image-url: option<string>,
+  }
+
+  record mangas-page {
+    mangas: list<s-manga>,
+    has-next-page: bool,
+  }
+
+  record sort-selection {
+    index: s32,
+    ascending: bool,
+  }
+
+  record select-filter {
+    name: string,
+    values: list<string>,
+    default-value: s32,
+  }
+
+  record text-filter {
+    name: string,
+    default-value: string,
+  }
+
+  record check-box-filter {
+    name: string,
+    default-value: bool,
+  }
+
+  record tri-state-filter {
+    name: string,
+    default-value: tri-state,
+  }
+
+  record sort-filter {
+    name: string,
+    values: list<string>,
+    default-value: option<sort-selection>,
+  }
+
+  record group-filter {
+    name: string,
+    children: list<u32>,
+  }
+
+  variant filter-node {
+    header(string),
+    separator(string),
+    select(select-filter),
+    text(text-filter),
+    check-box(check-box-filter),
+    tri-state(tri-state-filter),
+    sort(sort-filter),
+    group(group-filter),
+  }
+
+  record filter-list {
+    nodes: list<filter-node>,
+    roots: list<u32>,
+  }
+
+  record filter-change-step {
+    position: s32,
+    select-state: option<s32>,
+    text-state: option<string>,
+    check-box-state: option<bool>,
+    tri-state: option<tri-state>,
+    sort-state: option<sort-selection>,
+  }
+
+  record filter-change {
+    steps: list<filter-change-step>,
+  }
+
+  record bool-preference {
+    current-value: option<bool>,
+    default-value: bool,
+  }
+
+  record edit-text-preference {
+    current-value: option<string>,
+    default-value: option<string>,
+    dialog-title: option<string>,
+    dialog-message: option<string>,
+    text: option<string>,
+  }
+
+  record list-preference {
+    current-value: option<string>,
+    default-value: option<string>,
+    entries: list<string>,
+    entry-values: list<string>,
+  }
+
+  record multi-select-list-preference {
+    current-value: option<list<string>>,
+    default-value: option<list<string>>,
+    dialog-title: option<string>,
+    dialog-message: option<string>,
+    entries: list<string>,
+    entry-values: list<string>,
+  }
+
+  variant preference-kind {
+    switch-pref(bool-preference),
+    check-box-pref(bool-preference),
+    edit-text-pref(edit-text-preference),
+    list-pref(list-preference),
+    multi-select-list-pref(multi-select-list-preference),
+  }
+
+  record preference {
+    key: option<string>,
+    title: option<string>,
+    summary: option<string>,
+    visible: bool,
+    enabled: bool,
+    kind: preference-kind,
+  }
+
+  variant pref-value {
+    bool-val(bool),
+    text(string),
+    multi(list<string>),
+  }
+
+  record source-info {
+    id: s64,
+    name: string,
+    lang: string,
+    supports-latest: bool,
+    is-configurable: bool,
+    display-name: string,
+    base-url: option<string>,
+    home-url: option<string>,
+  }
+
+  record manifest {
+    pkg: string,
+    name: string,
+    lang: string,
+    version-code: s64,
+    content-warning: s64,
+    sources: list<source-info>,
+  }
+
+  record manga-update {
+    manga: s-manga,
+    chapters: list<s-chapter>,
+  }
+
+  record fetched {
+    content-type: string,
+    body: list<u8>,
+  }
+
+  record urls {
+    manga-url: option<string>,
+    chapter-urls: list<option<string>>,
+  }
+
+  variant source-error {
+    http(u16),
+    io(bool),
+    unsupported,
+    not-found,
+    other(string),
+  }
+}
+
+interface source-v2 {
+  use types.{
+    fetched, filter-change, filter-list, manga-update as manga-update-data, mangas-page,
+    manifest as manifest-data, page, pref-value, preference, s-chapter, s-manga, source-error,
+    urls as urls-data,
+  };
+
+  configure: func(descriptor: string) -> result<_, string>;
+  manifest: func() -> manifest-data;
+  popular: func(source-id: s64, page: s32) -> result<mangas-page, source-error>;
+  latest: func(source-id: s64, page: s32) -> result<mangas-page, source-error>;
+  search: func(source-id: s64, page: s32, query: string, filters: list<filter-change>) -> result<mangas-page, source-error>;
+  filters: func(source-id: s64) -> result<filter-list, source-error>;
+  manga-update: func(source-id: s64, manga: s-manga, chapters: list<s-chapter>, details: bool, chapters-requested: bool) -> result<manga-update-data, source-error>;
+  prepare-chapters: func(source-id: s64, manga: s-manga, chapters: list<s-chapter>) -> result<list<s-chapter>, source-error>;
+  urls: func(source-id: s64, manga: option<s-manga>, chapters: list<s-chapter>) -> result<urls-data, source-error>;
+  page-list: func(source-id: s64, chapter: s-chapter) -> result<list<page>, source-error>;
+  image-url: func(source-id: s64, page: page) -> result<string, source-error>;
+  fetch-image: func(source-id: s64, page: page) -> result<fetched, source-error>;
+  fetch-thumbnail: func(source-id: s64, url: string) -> result<fetched, source-error>;
+  preferences: func(source-id: s64) -> result<list<preference>, source-error>;
+  set-preference: func(source-id: s64, position: u32, value: pref-value) -> result<list<preference>, source-error>;
+}
+
+world extension {
+  import http;
+  export source;
+}
+
+world extension-v2 {
+  import http;
+  export source-v2;
+}

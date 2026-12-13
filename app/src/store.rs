@@ -417,6 +417,8 @@ pub struct Prefs {
     #[serde(default)]
     pub host_heap_mb: Option<u32>,
     #[serde(default)]
+    pub host_idle_minutes: Option<u32>,
+    #[serde(default)]
     pub vertical_reader: bool,
     /// Paged mode turns pages right to left, as most manga reads.
     #[serde(default)]

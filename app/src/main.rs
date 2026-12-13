@@ -15,6 +15,7 @@ mod fonts;
 mod global;
 mod history;
 mod host;
+mod runtime;
 mod images;
 mod input;
 mod library;
@@ -454,8 +455,8 @@ async fn call_raw_inner(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: V
             };
             match attempt {
                 Some(Ok(solved)) => {
-                    let _ = host.set_cookies(&url, solved.cookies).await;
-                    let _ = host.call("setUserAgent", serde_json::json!({ "url": url, "userAgent": solved.user_agent })).await;
+                    let _ = host.call("setCookies", serde_json::json!({"source":params["source"],"url":url,"cookies":solved.cookies})).await;
+                    let _ = host.call("setUserAgent", serde_json::json!({ "source":params["source"], "url": url, "userAgent": solved.user_agent })).await;
                     match host.call(op, params.clone()).await {
                         Err(HostError::Challenge { .. }) => eprintln!("The solver's cookies didn't pass {url}, trying the webview"),
                         other => return other.map_err(|e| e.to_string()),
@@ -464,11 +465,11 @@ async fn call_raw_inner(host: &Arc<Host>, cx: &mut AsyncApp, op: &str, params: V
                 Some(Err(e)) => eprintln!("{e}, trying the webview"),
                 None => {}
             }
-            let solved = cx.update(|cx| challenge::solve(cx, host.clone(), url.clone(), challenge::browser_user_agent(user_agent)));
+            let solved = cx.update(|cx| challenge::solve(cx, host.clone(), params["source"].as_str().map(str::to_owned), url.clone(), challenge::browser_user_agent(user_agent)));
             if solved.await.unwrap_or(false) {
                 match host.call(op, params.clone()).await {
                     Err(HostError::Challenge { .. }) => {
-                        let _ = host.call("browserOnly", serde_json::json!({ "url": url })).await;
+                        let _ = host.call("browserOnly", serde_json::json!({ "source":params["source"], "url": url })).await;
                         host.call(op, params).await.map_err(|e| e.to_string())
                     }
                     other => other.map_err(|e| e.to_string()),
@@ -972,6 +973,7 @@ fn main() {
     fonts::set_dir(data_dir.join("fonts"));
     let first = Store::load(data_dir.join("library.json"));
     fonts::choose(&first.prefs().fonts);
+    host::IDLE_MINUTES.store(first.prefs().host_idle_minutes.unwrap_or(10) as u64, std::sync::atomic::Ordering::Relaxed);
     let heap_mb = first.prefs().host_heap_mb.unwrap_or_else(host::auto_heap_mb);
     let _ = host::LAUNCH_HEAP_MB.set(heap_mb);
     let host = Host::spawn(&host::host_bin(), &data_dir.join("host"), heap_mb)
@@ -1012,7 +1014,7 @@ fn main() {
             let host = host.clone();
             cx.spawn(async move |cx| {
                 let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
-                let solved = cx.update(|cx| challenge::solve(cx, host, url, ua.into())).await;
+                let solved = cx.update(|cx| challenge::solve(cx, host, None, url, ua.into())).await;
                 eprintln!("challenge solved: {solved:?}");
             })
             .detach();

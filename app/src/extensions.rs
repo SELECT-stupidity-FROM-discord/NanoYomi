@@ -1,6 +1,8 @@
 //! Extensions from the repos you add. A repo's signing key is pinned when you add it, and every jar is checked against it.
 //! Everything here blocks, so run it off the main thread.
 
+#[path = "signed_repo.rs"]
+mod signed_repo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -17,8 +19,24 @@ pub struct Repo {
     pub key: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WasmMeta {
+    pub sha256: String,
+    pub descriptor: String,
+}
+
+pub fn is_wasm(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
+}
+
+pub fn wasm_meta(path: &Path) -> Result<WasmMeta, String> {
+    let bytes = std::fs::read(path.with_added_extension("json")).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct Ext {
+    pub wasm: Option<WasmMeta>,
     pub pkg: String,
     pub name: String,
     pub version: String,
@@ -40,7 +58,7 @@ pub struct Ext {
 impl Ext {
     /// An installed extension that none of your repos lists any more.
     pub fn orphan(pkg: &str, name: &str, version: &str, langs: Vec<String>, icon_url: String) -> Ext {
-        Ext { pkg: pkg.into(), name: name.into(), version: version.into(), langs, nsfw: false, mixed: false, source_ids: vec![], sites: vec![], site: None, icon_url, jar_url: String::new(), key: String::new() }
+        Ext { wasm: None, pkg: pkg.into(), name: name.into(), version: version.into(), langs, nsfw: false, mixed: false, source_ids: vec![], sites: vec![], site: None, icon_url, jar_url: String::new(), key: String::new() }
     }
 
     pub fn is_update_over(&self, have: &str) -> bool {
@@ -97,14 +115,23 @@ fn index_url(input: &str) -> String {
 }
 
 /// Reads a repo for the first time and remembers the key it's signed with.
-pub fn add_repo(input: &str) -> Result<Repo, String> {
+pub fn add_repo(input: &str, data_dir: &Path) -> Result<Repo, String> {
     let url = index_url(input);
     if !url.starts_with("https://") {
         return Err("Repo addresses start with https://".into());
     }
     let text = get(&url)?.into_string()?;
     let index: Value = serde_json::from_str(&text).map_err(|_| format!("{url} isn't a repo index"))?;
-    let key = index["signingKey"].as_str().filter(|k| k.len() == 64).ok_or("This repo doesn't list a signing key")?.to_lowercase();
+    let key = index["signingKey"].as_str().ok_or("Missing signing key")?;
+    if key.len() != 64 {
+        let repo = Repo { url, name: index["name"].as_str().unwrap_or("Repo").into(), key: key.into() };
+        if signed_repo::fetch(data_dir, &repo, text)?.is_empty() {
+            return Err("No supported WASM extensions".into());
+        }
+        return Ok(repo);
+    }
+    if !key.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Invalid JAR signing key".into()); }
+    let key = key.to_lowercase();
     let name = index["name"].as_str().unwrap_or("Repo").to_string();
     let list = parse_index(&text, &key)?;
     if list.is_empty() {
@@ -119,6 +146,7 @@ pub fn fetch_index(repos: &[Repo], data_dir: &Path) -> (Vec<Ext>, Vec<String>) {
     let mut errors = vec![];
     for repo in repos {
         let fetched = get(&repo.url).and_then(Body::into_string).and_then(|text| {
+            if repo.key.len() != 64 { return signed_repo::fetch(data_dir, repo, text); }
             let exts = parse_index(&text, &repo.key)?;
             save_index(&repo.url, &exts);
             Ok(exts)
@@ -176,6 +204,7 @@ fn load_index(url: &str, key: &str) -> Vec<Ext> {
                 sites: unlines(r.get(7)?),
                 site: r.get(8)?,
                 icon_url: r.get(9)?,
+                wasm: None,
                 jar_url: r.get(10)?,
                 key: r.get(11)?,
             })
@@ -187,6 +216,7 @@ fn load_index(url: &str, key: &str) -> Vec<Ext> {
 
 /// The saved list, or the file older versions kept in its place, which is moved into the database the first time it's read.
 fn cached(repo: &Repo, data_dir: &Path) -> Vec<Ext> {
+    if repo.key.len() != 64 { return signed_repo::cached(data_dir, repo).unwrap_or_default(); }
     let saved = load_index(&repo.url, &repo.key);
     if !saved.is_empty() {
         return saved;
@@ -209,7 +239,7 @@ pub fn cached_index(repos: &[Repo], data_dir: &Path) -> Vec<Ext> {
     list
 }
 
-/// Extensions without a desktop build are left out, since the host only loads jars.
+/// Normalize JAR and verified WASM catalogs into the same rows.
 fn parse_index(text: &str, key: &str) -> Result<Vec<Ext>, String> {
     let index: Value = serde_json::from_str(text).map_err(|e| format!("repo index: {e}"))?;
     check_key(index["signingKey"].as_str(), key)?;
@@ -231,13 +261,19 @@ fn parse_index(text: &str, key: &str) -> Result<Vec<Ext>, String> {
                 langs = vec!["all".into()];
             }
             Some(Ext {
+                wasm: if key.len() != 64 && e["wasm"].is_string() {
+                    Some(WasmMeta {
+                        sha256: e["sha256"].as_str()?.to_string(),
+                        descriptor: e.get("descriptor").filter(|v| !v.is_null()).map(Value::to_string).unwrap_or_default(),
+                    })
+                } else { None },
                 pkg: e["packageName"].as_str()?.to_string(),
                 name: e["name"].as_str()?.trim_start_matches("Tachiyomi: ").to_string(),
                 version: e["versionName"].as_str().unwrap_or("0").to_string(),
                 langs,
-                nsfw: e["contentWarning"] == "CONTENT_WARNING_NSFW",
-                mixed: e["contentWarning"] == "CONTENT_WARNING_MIXED",
-                source_ids: e["sources"].as_array()?.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect(),
+                nsfw: e["contentWarning"] == "CONTENT_WARNING_NSFW" || e["contentWarning"] == "NSFW",
+                mixed: e["contentWarning"] == "CONTENT_WARNING_MIXED" || e["contentWarning"] == "MIXED",
+                source_ids: e["sources"].as_array()?.iter().filter_map(|s| s["id"].as_str().map(str::to_string).or_else(|| s["id"].as_u64().map(|i| i.to_string()))).collect(),
                 sites: split_sites(&pairs),
                 site: None,
                 icon_url: e["resources"]["iconUrl"].as_str().unwrap_or_default().to_string(),
@@ -253,14 +289,18 @@ fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("extensions")
 }
 
-/// Downloads the jar unless this version is already here, and removes older versions.
+/// Keep the active version until the dispatcher validates its replacement.
 pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
     let jar = jar_path(data_dir, &ext.pkg, &ext.version)?;
+    if let Some(meta) = &ext.wasm {
+        let bytes = get(&ext.jar_url)?.into_bytes()?;
+        return save_wasm(&jar, &bytes, meta);
+    }
     if !jar.exists() {
         let bytes = get(&ext.jar_url)?.into_bytes()?;
         write_jar(&jar, &bytes)?;
     }
-    finish(&ext.pkg, &jar, &ext.key, data_dir)
+    finish(&jar, &ext.key)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,7 +319,7 @@ pub fn local_from(path: PathBuf, info: &Value) -> Result<Local, String> {
     // The file name is `<package>-<version>.jar`, so neither may hold a dash.
     let version = text("version").replace(['-', '/', '\\'], "_");
     if pkg.is_empty() || key.len() != 64 || !pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
-        return Err("This jar doesn't look like an extension".into());
+        return Err("Unrecognized extension manifest".into());
     }
     Ok(Local { path, pkg, name, version, key })
 }
@@ -287,6 +327,15 @@ pub fn local_from(path: PathBuf, info: &Value) -> Result<Local, String> {
 /// The icon is a URL or a file.
 pub fn install_local(local: &Local, icon: &str, data_dir: &Path) -> Result<PathBuf, String> {
     let jar = jar_path(data_dir, &local.pkg, &local.version)?;
+    if is_wasm(&local.path) {
+        let bytes = std::fs::read(&local.path).map_err(|e|e.to_string())?;
+        let path = save_wasm(&jar, &bytes, &WasmMeta { sha256: local.key.clone(), descriptor: String::new() })?;
+        if !icon.trim().is_empty() { std::fs::write(path.with_added_extension("icon"),icon.trim()).map_err(|e|e.to_string())?; }
+        return Ok(path);
+    }
+    if jar.exists() && jar.with_added_extension("sources").exists() {
+        return Err("This JAR version is already installed. Remove it before reinstalling.".into());
+    }
     if jar != local.path {
         write_jar(&jar, &std::fs::read(&local.path).map_err(|e| e.to_string())?)?;
     }
@@ -295,38 +344,63 @@ pub fn install_local(local: &Local, icon: &str, data_dir: &Path) -> Result<PathB
     if !icon.trim().is_empty() {
         std::fs::write(icon_file, icon.trim()).map_err(|e| e.to_string())?;
     }
-    finish(&local.pkg, &jar, &local.key, data_dir)
+    finish(&jar, &local.key)
+}
+
+fn save_wasm(jar: &Path, bytes: &[u8], meta: &WasmMeta) -> Result<PathBuf, String> {
+    if crate::runtime::digest(bytes) != meta.sha256 { return Err("WASM checksum mismatch".into()); }
+    let file = jar.with_extension("wasm");
+    if file.exists() && file.with_added_extension("sources").exists() {
+        return Err("This WASM version is already installed. Remove it before reinstalling.".into());
+    }
+    write_jar(&file, bytes)?;
+    write_jar(&file.with_added_extension("json"), &serde_json::to_vec(meta).map_err(|e|e.to_string())?)?;
+    Ok(file)
 }
 
 fn jar_path(data_dir: &Path, pkg: &str, version: &str) -> Result<PathBuf, String> {
+    if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
+        || version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+".contains(&b)) {
+        return Err("Invalid package name or version".into());
+    }
     let dir = dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join(format!("{pkg}-{version}.jar")))
 }
 
 fn write_jar(jar: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = jar.with_extension("part");
+    let tmp = jar.with_added_extension("part");
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, jar)).map_err(|e| e.to_string())
 }
 
-fn finish(pkg: &str, jar: &Path, key: &str, data_dir: &Path) -> Result<PathBuf, String> {
+fn finish(jar: &Path, key: &str) -> Result<PathBuf, String> {
     std::fs::write(jar.with_extension("key"), key).map_err(|e| e.to_string())?;
+
+    Ok(jar.to_path_buf())
+}
+
+pub fn activate(pkg: &str, jar: &Path, data_dir: &Path) {
     for (p, other) in installed(data_dir) {
         if p == pkg && other != jar {
             remove(&other);
         }
     }
-    Ok(jar.to_path_buf())
 }
 
-fn remove(jar: &Path) {
+pub fn remove(jar: &Path) {
     let _ = std::fs::remove_file(jar);
+    let _ = std::fs::remove_file(jar.with_added_extension("sources"));
+    if is_wasm(jar) {
+        let _ = std::fs::remove_file(jar.with_added_extension("json"));
+        let _ = std::fs::remove_file(jar.with_added_extension("icon"));
+        return;
+    }
     let _ = std::fs::remove_file(jar.with_extension("key"));
     let _ = std::fs::remove_file(jar.with_extension("icon"));
 }
 
 pub fn icon_for(jar: &Path) -> Option<String> {
-    std::fs::read_to_string(jar.with_extension("icon")).ok().map(|i| i.trim().to_string()).filter(|i| !i.is_empty())
+    std::fs::read_to_string(if is_wasm(jar) { jar.with_added_extension("icon") } else { jar.with_extension("icon") }).ok().map(|i| i.trim().to_string()).filter(|i| !i.is_empty())
 }
 
 /// The key a jar must be signed with: the one its repo had when it was installed.
@@ -347,7 +421,7 @@ pub fn uninstall(pkg: &str, data_dir: &Path) {
     }
 }
 
-/// Installed jars, named `<package>-<version>.jar`.
+/// JARs and WASM components share the package-version naming convention.
 pub fn installed(data_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir(data_dir)) else { return vec![] };
     let mut list: Vec<_> = entries
@@ -360,7 +434,7 @@ pub fn installed(data_dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn package_of(file: &str) -> Option<String> {
-    Some(file.strip_suffix(".jar")?.rsplit_once('-')?.0.to_string())
+    Some(file.strip_suffix(".jar").or_else(|| file.strip_suffix(".wasm"))?.rsplit_once('-')?.0.to_string())
 }
 
 /// A key other than the pinned one means the repo changed hands or was tampered with.
@@ -376,7 +450,7 @@ fn check_key(listed: Option<&str>, pinned: &str) -> Result<(), String> {
 }
 
 fn get(url: &str) -> Result<Body, String> {
-    ureq::get(url).call().map(Body).map_err(|e| format!("{url}: {e}"))
+    ureq::get(url).config().timeout_global(Some(std::time::Duration::from_secs(60))).build().call().map(Body).map_err(|e| format!("{url}: {e}"))
 }
 
 struct Body(ureq::http::Response<ureq::Body>);
@@ -385,8 +459,8 @@ impl Body {
     fn into_bytes(mut self) -> Result<Vec<u8>, String> {
         self.0.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
     }
-    fn into_string(mut self) -> Result<String, String> {
-        self.0.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())
+    fn into_string(self) -> Result<String, String> {
+        String::from_utf8(self.into_bytes()?).map_err(|e| e.to_string())
     }
 }
 
@@ -411,6 +485,7 @@ mod tests {
             sites: vec!["a.example".into(), "b.example".into()],
             site: Some("a.example".into()),
             icon_url: "https://i.example/icon.png".into(),
+            wasm: None,
             jar_url: "https://j.example/ext.jar".into(),
             key: repo().key,
         }
@@ -472,6 +547,7 @@ mod tests {
         install_local(&old, "", &dir).unwrap();
         let new = local_from(picked, &info("1.1")).unwrap();
         let jar = install_local(&new, " /tmp/icon.png ", &dir).unwrap();
+        activate(&new.pkg, &jar, &dir);
         assert_eq!(installed(&dir), vec![("my.ext".to_string(), jar.clone())], "the older version is gone");
         assert_eq!(key_for(&jar), "ab".repeat(32));
         assert_eq!(icon_for(&jar).as_deref(), Some("/tmp/icon.png"));
@@ -537,7 +613,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn adds_keiyoushi_from_its_mihon_address() {
-        let repo = add_repo("https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json").unwrap();
+        let repo = add_repo("https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json", &std::env::temp_dir()).unwrap();
         assert_eq!(repo.key, OLD_KEY);
         let dir = std::env::temp_dir().join("nano-repo-test");
         let (list, errors) = fetch_index(&[repo], &dir);

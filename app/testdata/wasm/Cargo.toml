@@ -1,0 +1,17 @@
+[package]
+name = "nano-test-source"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+suwayomi-source-api = { path = "../../source-api" }
+async-trait = "0.1"
+
+[profile.release]
+opt-level = "s"
+strip = true

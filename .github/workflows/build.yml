@@ -95,6 +95,17 @@ jobs:
         shell: bash
         run: ./gradlew test installDist
 
+      - name: Test both extension runtimes
+        if: matrix.name == 'windows-x64'
+        working-directory: app
+        shell: bash
+        run: |
+          rustup target add wasm32-wasip2
+          cargo build --locked --manifest-path testdata/wasm/Cargo.toml --target wasm32-wasip2 --release
+          export NANO_TEST_WASM="$PWD/testdata/wasm/target/wasm32-wasip2/release/nano_test_source.wasm"
+          test -f "$NANO_TEST_WASM"
+          cargo test --locked --release --target ${{ matrix.target }}
+
       # The modules past jdeps' list are ones extensions reach at run time: java.desktop for Bitmap and Canvas,
       # EC for TLS, extra charsets, java.sql dates and locale data for date parsing.
       - name: Bundle
