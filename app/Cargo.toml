@@ -5,6 +5,15 @@ edition = "2024"
 license = "MPL-2.0"
 
 [dependencies]
+suwayomi-source-api = { path = "source-api" }
+tempfile = "3"
+async-trait = "0.1"
+indexmap = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["brotli","cookies","deflate","gzip","http2","rustls-tls"] }
+ed25519-dalek = "2"
+wasmtime = { version = "51.0.1", default-features = false, features = ["async", "component-model", "cranelift", "pooling-allocator", "runtime", "std"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p2"] }
 gpui = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a" }
 # Without font-kit, GPUI on macOS uses a text system that draws nothing.
 gpui_platform = { git = "https://github.com/Chelys-Bit-Perfect-Player/gpui", rev = "df270126f81f3a1ead91d27591aee61621a7cd5a", features = ["font-kit", "wayland", "x11"] }

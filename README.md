@@ -12,7 +12,7 @@
   <a href="https://discord.gg/BhgUAXHKzr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-e85a3c?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-Nano is a free and open source manga reader for the desktop. It runs the same extensions as [Mihon](https://github.com/mihonapp/mihon) and Tachiyomi, so the sources you use on your phone work on your computer too. The app is native (Rust and [GPUI](https://www.gpui.rs), the UI framework behind Zed), and extensions run in a small JVM host beside it.
+Nano is a free and open source manga reader for the desktop. It runs the same extensions as [Mihon](https://github.com/mihonapp/mihon) and Tachiyomi, so the sources you use on your phone work on your computer too. The app is native (Rust and [GPUI](https://www.gpui.rs), the UI framework behind Zed), and runs Koma-compatible WASM extensions directly through Wasmtime. A bundled JVM host starts on demand for legacy JAR extensions.
 
 ![Library](./.github/readme-images/library.jpg)
 
@@ -26,13 +26,23 @@ Nano is a free and open source manga reader for the desktop. It runs the same ex
 
 ## Features
 
-* Runs Mihon and Tachiyomi extensions from any repo you add. Nano ships no repo, and only runs extensions signed with the key it saved when you added the repo.
+* Supports signed WASM and Mihon desktop repositories. You choose which repositories to add.
 * A library with unread counts, the latest chapters and your history.
 * Left to right, right to left and vertical reading, with a page scrubber and chapter list.
 * Per-series scanlator filters and migration to another source.
 * Cloudflare checks passed in a built-in web engine.
 * Mihon `.tachibk` backup and restore, [SyncYomi](https://github.com/syncyomi/syncyomi) sync, and MyAnimeList, AniList, Kitsu and MangaUpdates tracking.
 * Bounded memory use, and a bundled Java runtime so there is nothing else to install.
+
+## Extension runtimes
+
+Open **Extensions → Repos** and add the HTTPS address of a repository you trust. Nano ships without any repositories. The **WASM** and **JVM** filters identify which runtime each package uses. A WASM-only library can browse, read and download without starting Java or connecting to a Koma server.
+
+Nano pins the repository key on first use. For WASM it verifies the Ed25519 signature over the catalog, rejects older sequences and checks the SHA-256 of each download. **Install from file** accepts standalone WASM components and JARs. Local WASM files are unsigned. Shared components that need a site descriptor must be installed through their repository. WASM extensions can make HTTP requests through Nano. They have no direct socket or filesystem access. Only use trusted JARs, which run with desktop permissions.
+
+When both repositories list the same package, choose **Switch to WASM** or **Switch to JVM**. Nano checks that the replacement covers the existing source IDs and retains the names used by downloads. Updates stay on the selected runtime. Library entries and reading progress keep their original IDs and URLs. Each runtime keeps separate preferences. On a first switch, Nano can copy matching switches and list choices from settings previously viewed in Nano. Free-text settings and sign-ins stay separate.
+
+The JVM stops after 10 minutes of inactivity by default. Change this in Settings. JARs installed before this version may start Java once to discover and cache their sources.
 
 ## Download
 
@@ -58,7 +68,7 @@ Each platform also has a portable download (`nano-<platform>-portable.zip`, or `
 
 ## Building
 
-Nano needs Rust (2024 edition) and JDK 17 or newer.
+Use current stable Rust and NASM on x86-64. Build the JVM host with JDK 17 or 21 for JAR support. For WASM alone, run `cargo run --release` from `app`.
 
 ```sh
 # The extension host
@@ -67,6 +77,21 @@ cd host && ./gradlew installDist
 # The app (finds the host build next to it)
 cd ../app && cargo run --release
 ```
+
+### Extension tests
+
+From `app`, run the following in a POSIX shell. If you set `CARGO_TARGET_DIR`, use its path for the fixture output.
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --locked --manifest-path testdata/wasm/Cargo.toml --target wasm32-wasip2 --release
+export NANO_TEST_WASM="$PWD/testdata/wasm/target/wasm32-wasip2/release/nano_test_source.wasm"
+cargo test --locked
+```
+
+The fixture exercises search, chapter loading and image download offline. To test a signed store with both standalone and descriptor-based packages, set `NANO_TEST_REPO` and run `cargo test --locked signed_store_install -- --ignored`.
+
+The source API, WIT definitions and Wasmtime bindings are adapted from [Koma Server](https://github.com/koma-reader/koma-server/tree/0fd31a6125dc76127230f320cc6733aa3cd8bd04) under MPL-2.0. The local copies live under `app/source-api` and `app/src/runtime`.
 
 Environment variables:
 * `NANO_HOST`: path to the extension host launcher, if it isn't the dev build in `host/`.

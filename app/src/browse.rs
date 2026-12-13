@@ -450,7 +450,7 @@ impl Render for Browse {
             .when(self.status == crate::NEEDS_SITE && self.source.as_ref().is_some_and(|s| !s.base_url.is_empty()), |d| {
                 d.child(segment("open-site", "Open the site", false).border_1().border_color(rgb(LINE)).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(s) = &this.source {
-                        crate::challenge::browse(cx, s.host.clone(), s.base_url.clone(), crate::challenge::browser_user_agent(String::new()));
+                        crate::challenge::browse(cx, s.host.clone(), Some(s.id.clone()), s.base_url.clone(), crate::challenge::browser_user_agent(String::new()));
                     }
                 })))
             }));

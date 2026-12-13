@@ -197,6 +197,7 @@ fn settings(d: &Data) -> Settings {
     let opt = |v: Option<u32>| v.map_or(Sql::Null, |v| int(v as i64));
     let mut out = Settings {
         scalars: vec![
+            ("host_idle_minutes", opt(p.host_idle_minutes)),
             ("host_heap_mb", opt(p.host_heap_mb)),
             ("vertical_reader", flag(p.vertical_reader)),
             ("right_to_left", flag(p.right_to_left)),
@@ -281,6 +282,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
         _ => d.to_string(),
     };
     let p = &mut d.prefs;
+    p.host_idle_minutes = opt("host_idle_minutes", p.host_idle_minutes);
     p.host_heap_mb = opt("host_heap_mb", p.host_heap_mb);
     p.vertical_reader = on("vertical_reader", p.vertical_reader);
     p.right_to_left = on("right_to_left", p.right_to_left);
@@ -890,6 +892,7 @@ mod tests {
             page_cache_mb: Some(512),
             prefs: Prefs {
                 host_heap_mb: Some(2048),
+                host_idle_minutes: Some(5),
                 vertical_reader: true,
                 right_to_left: true,
                 double_page: true,
@@ -1034,6 +1037,7 @@ mod tests {
             }
         }
         // Settings added since the file was written
+        expected.prefs.host_idle_minutes = None;
         expected.prefs.pinned.clear();
         expected.prefs.double_page = false;
         expected.prefs.page_gap = 0;

@@ -951,9 +951,9 @@ impl Render for Settings {
                     .flex()
                     .flex_col()
                     .gap(u(4.))
-                    .child(div().text_size(u(15.)).font_weight(FontWeight::SEMIBOLD).child("Extension memory"))
+                    .child(div().text_size(u(15.)).font_weight(FontWeight::SEMIBOLD).child("Java extension memory"))
                     .child(div().text_size(u(13.)).text_color(rgb(MUTED)).child(
-                        "How much memory extensions can use.",
+                        "Maximum heap for JVM extensions.",
                     ))
                     .when(restart, |d| d.child(div().text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child("Restart Nano to apply"))),
             )
@@ -1182,6 +1182,16 @@ impl Render for Settings {
             .child(pages)
             .child(div().pt(u(24.)).pb(u(10.)).font_family(crate::fonts::mono()).text_size(u(11.)).text_color(rgb(FAINT)).child("MEMORY"))
             .child(heap)
+            .child(div().flex().items_center().gap_2().py(u(12.)).child("Stop Java when idle for")
+                .children([1u32, 5, 10, 30, 60].map(|minutes| {
+                    let store = self.store.clone();
+                    let chosen = store.read(cx).prefs().host_idle_minutes.unwrap_or(10);
+                    small_button(("idle", minutes as usize), "", chosen == minutes).child(format!("{minutes} min"))
+                        .on_click(move |_, _, cx| {
+                            crate::host::IDLE_MINUTES.store(minutes.into(), std::sync::atomic::Ordering::Relaxed);
+                            store.update(cx, |s,cx| s.edit_prefs(cx, |p| p.host_idle_minutes = Some(minutes)));
+                        })
+                })))
     }
 }
 

@@ -1,4 +1,4 @@
-//! Installed extensions and their sources. Every jar is loaded into the host at startup.
+//! Installed extensions and their sources. Restore cached source metadata before starting either runtime.
 
 use crate::extensions::{self, Ext, Repo};
 use crate::host::Host;
@@ -25,6 +25,7 @@ pub struct Registry {
     data_dir: PathBuf,
     pub sources: Vec<SourceInfo>,
     pub installed: HashSet<String>,
+    pub wasm: HashSet<String>,
     /// Installed version per package, for extensions no added repo lists.
     pub versions: std::collections::HashMap<String, String>,
     pub icons: std::collections::HashMap<String, String>,
@@ -44,6 +45,7 @@ impl Registry {
             data_dir,
             sources: vec![],
             installed: HashSet::new(),
+            wasm: HashSet::new(),
             versions: Default::default(),
             icons: Default::default(),
             ready: false,
@@ -74,13 +76,14 @@ impl Registry {
                 let cx = cx.clone();
                 async move {
                     let mut cx = cx;
-                    let result = call(&host, &mut cx, "load", json!({ "jar": jar, "signingKey": key })).await;
-                    (pkg, version, icon, result)
+                    let result = call(&host, &mut cx, "load", json!({ "jar": jar, "pkg": pkg, "restore": true, "signingKey": key })).await;
+                    (pkg, version, icon, result, extensions::is_wasm(&jar))
                 }
             }))
             .await;
             this.update(cx, |r, cx| {
-                for (pkg, version, icon, result) in loaded {
+                for (pkg, version, icon, result, wasm) in loaded {
+                    if wasm { r.wasm.insert(pkg.clone()); }
                     apply_loaded(r, pkg, version, icon, result);
                 }
                 r.sources.sort_by_cached_key(|s| s.name.to_lowercase());
@@ -197,7 +200,7 @@ impl Registry {
     }
 
     fn run_install(&mut self, pkg: String, job: impl FnOnce(&std::path::Path) -> Result<PathBuf, String> + Send + 'static, cx: &mut Context<Self>) {
-        if !self.busy.insert(pkg.clone()) {
+        if !self.ready || !self.busy.insert(pkg.clone()) {
             return;
         }
         cx.notify();
@@ -220,7 +223,10 @@ impl Registry {
 
     /// The host keeps the classes loaded until the next start.
     pub fn uninstall(&mut self, pkg: &str, cx: &mut Context<Self>) {
+        if self.busy.contains(pkg) { return; }
         extensions::uninstall(pkg, &self.data_dir);
+        self.host.forget(pkg);
+        self.wasm.remove(pkg);
         self.installed.remove(pkg);
         self.versions.remove(pkg);
         self.icons.remove(pkg);
@@ -262,8 +268,18 @@ async fn load(this: &WeakEntity<Registry>, host: &Arc<Host>, cx: &mut AsyncApp, 
     let key = extensions::key_for(&jar);
     let version = extensions::version_of(&jar);
     let icon = extensions::icon_for(&jar);
-    let result = call(host, cx, "load", json!({ "jar": jar, "signingKey": key })).await;
+    let result = call(host, cx, "load", json!({ "jar": jar, "pkg": pkg, "signingKey": key })).await;
     let _ = this.update(cx, |r, cx| {
+        if let Err(message) = &result {
+            r.status = message.clone().into();
+            if !r.installed.contains(&pkg) || r.wasm.contains(&pkg) != extensions::is_wasm(&jar) || r.versions.get(&pkg) != Some(&version) {
+                extensions::remove(&jar);
+            }
+            return;
+        }
+        extensions::activate(&pkg, &jar, &r.data_dir);
+        if extensions::is_wasm(&jar) { r.wasm.insert(pkg.clone()); } else { r.wasm.remove(&pkg); }
+        r.status = "".into();
         apply_loaded(r, pkg, version, icon, result);
         r.sources.sort_by_cached_key(|s| s.name.to_lowercase());
         cx.notify();

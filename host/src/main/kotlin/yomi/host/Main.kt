@@ -130,7 +130,7 @@ class Host {
 
         return when (str("op")) {
             "inspect" -> inspect(File(str("jar")))
-            "load" -> JsonArray(load(File(str("jar")), str("signingKey")).map { it.toJson() })
+            "load" -> JsonArray(load(File(str("jar")), str("signingKey"), req["reserved"]?.jsonArray?.map { it.jsonPrimitive.content }?.toSet().orEmpty()).map { it.toJson() })
             "popular" -> source().getPopularManga(page()).toJson()
             "latest" -> source().getLatestUpdates(page()).toJson()
             "filters" -> source().getFilterList().toJson()
@@ -248,7 +248,7 @@ class Host {
     }
 
     /** Loads a jar after checking it's signed by [signingKey]. */
-    private fun load(jar: File, signingKey: String): List<Source> {
+    private fun load(jar: File, signingKey: String, reserved: Set<String>): List<Source> {
         val (signers, manifest) = readJar(jar)
         if (signers != setOf(signingKey.lowercase())) throw SecurityException("signer $signers does not match $signingKey")
         val pkg = PKG_RE.find(manifest)?.groupValues?.get(1)
@@ -265,6 +265,8 @@ class Host {
                 }
             }
         }
+        val ids = list.map { it.id.toString() }
+        require(ids.distinct().size == ids.size && ids.none { it in reserved }) { "Duplicate extension source ID" }
         list.forEach { sources[it.id.toString()] = it }
         return list
     }

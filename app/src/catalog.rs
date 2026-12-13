@@ -42,6 +42,7 @@ pub struct Catalog {
     search: Entity<TextInput>,
     repo_input: Entity<TextInput>,
     adding: bool,
+    runtime: Option<bool>,
     tabs: Segmented,
     repo_error: Option<String>,
     local: Vec<extensions::Local>,
@@ -65,7 +66,6 @@ pub struct Catalog {
     index_key: Option<(usize, usize)>,
     index_len: usize,
     expanded: Vec<Ext>,
-    known_pkgs: HashSet<String>,
     top_langs: Vec<String>,
     built_list: Option<(u64, String, Option<String>, bool)>,
     moves: crate::sidebar::Reflow,
@@ -106,6 +106,7 @@ impl Catalog {
             search,
             repo_input,
             adding: false,
+            runtime: None,
             tabs: Segmented::new(&["Extensions", "Repos"], 0),
             repo_error: None,
             local: vec![],
@@ -127,7 +128,6 @@ impl Catalog {
             index_key: None,
             index_len: 0,
             expanded: vec![],
-            known_pkgs: HashSet::new(),
             top_langs: vec![],
             built_list: None,
             moves: Default::default(),
@@ -140,14 +140,18 @@ impl Catalog {
         if input.is_empty() || self.adding {
             return;
         }
+        let dir = self.store.read(cx).dir();
         self.adding = true;
         self.repo_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { extensions::add_repo(&input) }).await;
+            let result = cx.background_executor().spawn(async move { extensions::add_repo(&input, &dir) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.adding = false;
                 match result {
+                    Ok(repo) if this.store.read(cx).repos().iter().any(|r| r.url == repo.url && r.key != repo.key) => {
+                        this.repo_error = Some("Signing key changed. Remove the existing repository first if you trust the new key.".into());
+                    }
                     Ok(repo) => {
                         this.store.update(cx, |s, cx| s.add_repo(repo, cx));
                         this.repo_input.update(cx, |i, _| i.text.clear());
@@ -246,7 +250,7 @@ impl Catalog {
                             .gap(u(2.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(l.name.clone()))
                             .child(mono(format!("{} · v{}", l.pkg, l.version)))
-                            .child(mono("signed by".into()))
+                            .child(mono(if extensions::is_wasm(&l.path) { "Unsigned WASM · SHA-256" } else { "JVM · signed by" }.into()))
                             .child(mono(l.key[..32].to_string()))
                             .child(mono(l.key[32..].to_string())),
                     )
@@ -289,9 +293,9 @@ impl Catalog {
                         .flex_col()
                         .gap(u(12.))
                         .child(div().text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child(if one {
-                            "This jar didn't come from a repo you added. Only install it if you built it or trust whoever did, since it runs with full access to your computer."
+                            "Only install files you trust. Local WASM files are unsigned and can access the network. JAR files run with full access to your computer."
                         } else {
-                            "These jars didn't come from a repo you added. Only install them if you built them or trust whoever did, since they run with full access to your computer."
+                            "These files are outside your repositories. WASM files are unsigned and can access the network. JAR files have full access to your computer."
                         }))
                         .child(
                             div()
@@ -365,7 +369,7 @@ impl Catalog {
                     .child(small_button("pick-jar", "Install from file…", false).on_click(cx.listener(|this, _, _, cx| this.pick_jar(cx)))),
             )
             .child(div().pt(u(8.)).text_size(u(13.)).text_color(rgb(if self.repo_error.is_some() { ACCENT_TEXT } else { FAINT })).child(
-                self.repo_error.clone().unwrap_or_else(|| "The same repo addresses Mihon uses. Nano only installs extensions signed with the key a repo had when you added it.".into()),
+                self.repo_error.clone().unwrap_or_else(|| "Add a signed WASM or Mihon desktop repository. Nano remembers its signing key.".into()),
             ))
             .child(div().mt(u(20.)).flex().flex_col().border_t_1().border_color(rgb(RULE)).children(rows))
             .into_any_element()
@@ -393,7 +397,12 @@ impl Catalog {
     }
 
     fn add(&mut self, e: &Ext, cx: &mut Context<Self>) {
-        let installed = self.registry.read(cx).installed.contains(&e.pkg);
+        let registry = self.registry.read(cx);
+        if registry.installed.contains(&e.pkg) && registry.wasm.contains(&e.pkg) != e.wasm.is_some() {
+            self.registry.update(cx, |r, cx| r.install(e.clone(), cx));
+            return;
+        }
+        let installed = registry.installed.contains(&e.pkg);
         if let Some(site) = &e.site {
             let mut on = if installed { self.store.read(cx).sites(&e.pkg).cloned().unwrap_or_else(|| e.sites.clone()) } else { vec![] };
             on.push(site.clone());
@@ -482,6 +491,7 @@ impl Catalog {
         // Drop the stack trace the host adds.
         let error = registry.errors.get(&e.pkg).map(|err| format!("Couldn't load: {}", err.lines().next().unwrap_or(err)));
         let have = registry.versions.get(&e.pkg).cloned().unwrap_or_else(|| e.version.clone());
+        let runtime = if registry.wasm.contains(&e.pkg) { "WASM" } else { "JVM" };
         let update = e.is_update_over(&have).then(|| {
             let id = SharedString::from(format!("up-{}", row_key(&e)));
             if registry.busy.contains(&e.pkg) {
@@ -542,7 +552,7 @@ impl Catalog {
                                             .font_family(crate::fonts::mono())
                                             .text_size(u(12.))
                                             .text_color(rgb(FAINT))
-                                            .child(if multi { format!("v{have}") } else { format!("{} · v{have}", e.langs.join(" ")) }),
+                                            .child(if multi { format!("{runtime} · v{have}") } else { format!("{runtime} · {} · v{have}", e.langs.join(" ")) }),
                                     ),
                             )
                             .children(error.map(|err| div().text_size(u(13.)).text_color(rgb(ACCENT_TEXT)).child(err))),
@@ -565,7 +575,11 @@ impl Catalog {
             small_button(id, "Installing…", false).opacity(0.6)
         } else {
             let ext = e.clone();
-            small_button(id, "Install", true).on_click(cx.listener(move |this, _, _, cx| this.add(&ext, cx)))
+            let registry = self.registry.read(cx);
+            let label = if registry.installed.contains(&e.pkg) && registry.wasm.contains(&e.pkg) != e.wasm.is_some() {
+                if e.wasm.is_some() { "Switch to WASM" } else { "Switch to JVM" }
+            } else { "Install" };
+            small_button(id, label, true).on_click(cx.listener(move |this, _, _, cx| this.add(&ext, cx)))
         };
         div()
             .w(u(self.card_w))
@@ -605,7 +619,7 @@ impl Catalog {
                                 )
                             }),
                     )
-                    .child(div().truncate().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).child(format!("{} · v{}", e.langs.join(" "), e.version))),
+                    .child(div().truncate().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).child(format!("{} · {} · v{}", if e.wasm.is_some() { "WASM" } else { "JVM" }, e.langs.join(" "), e.version))),
             )
             .child(button)
             .into_any_element()
@@ -712,7 +726,7 @@ pub fn small_button(id: impl Into<gpui::ElementId>, label: impl Into<gpui::Share
 }
 
 fn row_key(e: &Ext) -> String {
-    format!("{}-{}", e.pkg, e.site.as_deref().unwrap_or(""))
+    format!("{}-{}-{}", e.pkg, e.wasm.is_some(), e.site.as_deref().unwrap_or(""))
 }
 
 impl Render for Catalog {
@@ -730,7 +744,6 @@ impl Render for Catalog {
             if let Some(index) = index_opt.as_deref() {
                 self.index_len = index.len();
                 self.expanded = index.iter().flat_map(Ext::rows).collect();
-                self.known_pkgs = index.iter().map(|e| e.pkg.clone()).collect();
                 let mut counts: HashMap<&str, usize> = HashMap::new();
                 for l in index.iter().flat_map(|e| e.langs.iter()).filter(|l| *l != "all") {
                     *counts.entry(l.as_str()).or_default() += 1;
@@ -741,7 +754,6 @@ impl Render for Catalog {
             } else {
                 self.index_len = 0;
                 self.expanded.clear();
-                self.known_pkgs.clear();
                 self.top_langs.clear();
             }
         }
@@ -753,7 +765,7 @@ impl Render for Catalog {
             let flags = store.prefs().nsfw;
             let (hide, mixed) = (flags.get(crate::store::Area::Extensions), flags.mixed);
             let flagged = |e: &Ext| hide && (e.nsfw || (mixed && e.mixed));
-            let is_on = |r: &Ext| registry.installed.contains(&r.pkg) && r.site.as_ref().is_none_or(|s| store.sites(&r.pkg).is_none_or(|on| on.contains(s)));
+            let is_on = |r: &Ext| registry.installed.contains(&r.pkg) && registry.wasm.contains(&r.pkg) == r.wasm.is_some() && r.site.as_ref().is_none_or(|s| store.sites(&r.pkg).is_none_or(|on| on.contains(s)));
             let matches = |e: &Ext| {
                 (query.is_empty() || e.name.to_lowercase().contains(query))
                     && list_key.2.as_ref().is_none_or(|l| e.langs.iter().any(|x| x == l || x == "all"))
@@ -762,6 +774,7 @@ impl Render for Catalog {
             self.installed.clear();
             self.available.clear();
             for r in &self.expanded {
+                if self.runtime.is_some_and(|wasm| wasm != r.wasm.is_some()) { continue; }
                 if is_on(r) {
                     if !flagged(r) {
                         self.installed.push(r.clone());
@@ -770,7 +783,7 @@ impl Render for Catalog {
                     self.available.push(r.clone());
                 }
             }
-            let mut orphans: Vec<&String> = registry.installed.iter().filter(|p| !self.known_pkgs.contains(*p)).collect();
+            let mut orphans: Vec<&String> = registry.installed.iter().filter(|p| self.runtime.is_none_or(|w| w == registry.wasm.contains(*p)) && !self.expanded.iter().any(|r| &r.pkg == *p && r.wasm.is_some() == registry.wasm.contains(*p))).collect();
             orphans.sort();
             for pkg in orphans {
                 let name = registry.sources.iter().find(|s| &s.pkg == pkg).map_or_else(|| pkg.rsplit('.').next().unwrap_or(pkg).to_string(), |s| s.name.clone());
@@ -834,6 +847,13 @@ impl Render for Catalog {
                         .flex()
                         .flex_wrap()
                         .gap(u(6.))
+                        .children([("All", None), ("WASM", Some(true)), ("JVM", Some(false))].map(|(label, runtime)| {
+                            chip(label, label, self.runtime == runtime).on_click(cx.listener(move |this, _, _, cx| {
+                                this.runtime = runtime;
+                                this.data_gen += 1;
+                                cx.notify();
+                            }))
+                        }))
                         .child(chip("lang-any", "all languages", lang.is_none()).on_click(cx.listener(|this, _, _, cx| {
                             this.lang = None;
                             cx.notify();
@@ -880,6 +900,9 @@ impl Render for Catalog {
                         cx.notify();
                     }))),
             )
+            .when(!self.registry.read(cx).status.is_empty(), |d| d.child(
+                div().px(u(PAD)).pt(u(10.)).text_color(rgb(ACCENT_TEXT)).child(self.registry.read(cx).status.clone())
+            ))
             .child(body)
             .children(self.settings.as_ref().map(|(v, _)| v.clone()))
             .children(self.local_drawer(cx))

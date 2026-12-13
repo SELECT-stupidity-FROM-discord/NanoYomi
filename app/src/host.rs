@@ -1,4 +1,4 @@
-//! Talks to the JVM extension host over JSON lines on stdin and stdout.
+//! Extension dispatcher and the JSON-lines transport for the optional JVM process.
 
 use futures::channel::oneshot;
 use serde_json::{Value, json};
@@ -29,17 +29,19 @@ impl fmt::Display for HostError {
 type Reply = Result<Value, HostError>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 
-pub struct Host {
+#[path = "dispatcher.rs"]
+mod dispatcher;
+pub use dispatcher::{Host, IDLE_MINUTES};
+
+struct Jvm {
     stdin: Mutex<ChildStdin>,
-    /// Requests from extensions that drive a WebView.
-    webview_requests: Mutex<Option<futures::channel::mpsc::UnboundedReceiver<Value>>>,
     pending: Pending,
     next_id: AtomicU64,
     child: Mutex<Child>,
 }
 
-impl Host {
-    pub fn spawn(bin: &Path, data_dir: &Path, heap_mb: u32) -> std::io::Result<Arc<Host>> {
+impl Jvm {
+    pub fn spawn(bin: &Path, data_dir: &Path, heap_mb: u32, wv_tx: futures::channel::mpsc::UnboundedSender<Value>) -> std::io::Result<Arc<Jvm>> {
         let mut cmd = Command::new(bin);
         // A packaged build carries its own trimmed Java runtime beside bin/, so users needn't install Java.
         if let Some(jre) = bin.parent().and_then(Path::parent).map(|d| d.join("jre")).filter(|j| j.exists()) {
@@ -70,7 +72,6 @@ impl Host {
         let pending: Pending = Arc::default();
 
         let reader_pending = pending.clone();
-        let (wv_tx, wv_rx) = futures::channel::mpsc::unbounded();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -91,9 +92,8 @@ impl Host {
             }
         });
 
-        Ok(Arc::new(Host {
+        Ok(Arc::new(Jvm {
             stdin: Mutex::new(stdin),
-            webview_requests: Mutex::new(Some(wv_rx)),
             pending,
             next_id: AtomicU64::new(1),
             child: Mutex::new(child),
@@ -118,24 +118,17 @@ impl Host {
         rx.await.unwrap_or_else(|_| Err(HostError::Failed("extension host dropped the request".into())))
     }
 
-    /// Only the first caller gets the stream.
-    pub fn take_webview_requests(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<Value>> {
-        self.webview_requests.lock().unwrap().take()
-    }
-
     pub fn notify(&self, event: &Value) {
         let mut w = self.stdin.lock().unwrap();
         let _ = writeln!(w, "{event}").and_then(|_| w.flush());
     }
-
-    pub async fn set_cookies(&self, url: &str, cookies: Vec<String>) -> Reply {
-        self.call("setCookies", json!({ "url": url, "cookies": cookies })).await
-    }
 }
 
-impl Drop for Host {
+impl Drop for Jvm {
     fn drop(&mut self) {
-        let _ = self.child.lock().unwrap().kill();
+        let child = self.child.get_mut().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
