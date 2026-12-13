@@ -182,7 +182,7 @@ fn history_undo_banner(id_prefix: &'static str, store: Entity<LnStore>, count: u
                 .cursor_pointer()
                 .text_color(rgb(MUTED))
                 .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
-                .child(gpui::svg().path("icons/win-close.svg").size(u(12.)))
+                .child(gpui::svg().path("icons/win-close.svg").size(u(12.)).text_color(rgb(MUTED)))
                 .on_click(move |_, _, cx| {
                     store.update(cx, |s, cx| s.dismiss_history_undo(cx));
                 }),
