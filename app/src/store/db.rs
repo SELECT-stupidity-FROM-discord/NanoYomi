@@ -204,6 +204,7 @@ fn settings(d: &Data) -> Settings {
             ("double_page", flag(p.double_page)),
             ("page_gap", int(p.page_gap as i64)),
             ("sidebar_collapsed", flag(p.sidebar_collapsed)),
+            ("ln", flag(p.ln)),
             ("auto_download", flag(p.auto_download)),
             ("reader_fullscreen", flag(p.reader_fullscreen)),
             ("chapters_oldest_first", flag(p.chapters_oldest_first)),
@@ -294,6 +295,7 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.double_page = on("double_page", p.double_page);
     p.page_gap = num("page_gap", p.page_gap as i64).max(0) as u32;
     p.sidebar_collapsed = on("sidebar_collapsed", p.sidebar_collapsed);
+    p.ln = on("ln", p.ln);
     p.auto_download = on("auto_download", p.auto_download);
     p.reader_fullscreen = on("reader_fullscreen", p.reader_fullscreen);
     p.chapters_oldest_first = on("chapters_oldest_first", p.chapters_oldest_first);
@@ -910,6 +912,7 @@ mod tests {
                 double_page: true,
                 page_gap: 16,
                 sidebar_collapsed: true,
+                ln: true,
                 auto_download: true,
                 fonts: [("ui".to_string(), "Inter".to_string())].into(),
                 reader_fullscreen: true,
@@ -1054,6 +1057,7 @@ mod tests {
         }
         // Settings added since the file was written
         expected.prefs.pinned.clear();
+        expected.prefs.ln = false;
         expected.deleted_category_uids.clear();
         expected.prefs.double_page = false;
         expected.prefs.page_gap = 0;
