@@ -590,15 +590,15 @@ struct Root {
     /// Bumped each time the panel opens or closes, or the sidebar folds, so their slides start over.
     panel_moves: usize,
     sidebar_moves: usize,
-    /// The extension whose sidebar row was right-clicked, and where
-    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
-    side_moves: sidebar::Reflow,
-    side_scroll: gpui::ScrollHandle,
     /// Light novel mode, built the first time it's needed.
     ln: Option<(Entity<ln::LnApp>, Subscription)>,
     data_dir: PathBuf,
     mode_anim: Option<sidebar::ModeAnim>,
     _mode_task: gpui::Task<()>,
+    /// The extension whose sidebar row was right-clicked, and where
+    pin_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    side_moves: sidebar::Reflow,
+    side_scroll: gpui::ScrollHandle,
     /// Extension icons shown in the sidebar.
     icons: covers::Covers,
     focus: gpui::FocusHandle,

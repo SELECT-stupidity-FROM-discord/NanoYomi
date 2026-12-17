@@ -120,7 +120,7 @@ impl Novel {
             };
             ((read_count as f32 + partial) / self.chapters.len() as f32).min(1.)
         });
-        Stats { unread, caught_up, read_fraction }
+        Stats { unread, not_read: self.chapters.len() - read_count, caught_up, read_fraction }
     }
 
     pub fn unread(&self) -> usize {

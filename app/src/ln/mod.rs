@@ -411,7 +411,7 @@ impl LnApp {
                 let (pin, menu_id) = (pins.contains(&e.id), e.id.clone());
                 item(SharedString::from(format!("side-{}", e.id)), short, name.clone(), on, narrow)
                     .group("source-row")
-                    .when(!narrow, |d| d.child(crate::sidebar::grip()))
+                    .when(!narrow, |d| d.child(crate::sidebar::grip(0.35)))
                     .on_drag(Dragged(grab, pin), move |_, _, _, cx| cx.new(|_| Tip(name.clone())))
                     .drag_over::<Dragged>(move |d, from, _, _| {
                         let at = |id: &str| line.iter().position(|i| i == id);
