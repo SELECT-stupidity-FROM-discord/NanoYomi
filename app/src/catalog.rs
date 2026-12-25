@@ -20,6 +20,8 @@ use std::sync::Arc;
 const PAD: f32 = 40.;
 const GAP: f32 = 16.;
 const CARD_MIN: f32 = 300.;
+/// Fits a usual name beside every button
+const INSTALLED_MIN: f32 = 460.;
 
 #[derive(Clone, Copy)]
 enum Section {
@@ -62,6 +64,10 @@ pub struct Catalog {
     card_w: f32,
     slot_w: f32,
     flow: crate::flow::Flow,
+    installed_cols: usize,
+    installed_w: f32,
+    installed_slot: f32,
+    installed_flow: crate::flow::Flow,
     lang: Option<String>,
     /// An extension's settings drawer, while open.
     settings: Option<(Entity<crate::ext_settings::ExtSettings>, Subscription)>,
@@ -140,6 +146,10 @@ impl Catalog {
             card_w: CARD_MIN,
             slot_w: CARD_MIN,
             flow: Default::default(),
+            installed_cols: 1,
+            installed_w: INSTALLED_MIN,
+            installed_slot: INSTALLED_MIN,
+            installed_flow: Default::default(),
             lang: None,
             settings: None,
             nsfw: false,
@@ -499,9 +509,9 @@ impl Catalog {
         }
     }
 
-    fn installed_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn installed_card(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let e = self.installed[i].clone();
-        let icon = self.icon(&e, 44., cx);
+        let icon = self.icon(&e, 40., cx);
         let registry = self.registry.read(cx);
         let langs = registry.languages(&e.pkg);
         let multi = langs.len() > 1;
@@ -538,17 +548,24 @@ impl Catalog {
             .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |s, cx| s.edit_prefs(cx, |p| p.toggle_pin(&pkg_pin)))));
         let row = e.clone();
         let remove = small_button(SharedString::from(format!("rm-{}", row_key(&e))), "Remove", false).on_click(cx.listener(move |this, _, _, cx| this.remove(&row, cx)));
+        let note = if multi { format!("v{have}") } else { format!("{} · v{have}", e.langs.join(" ")) };
+        // Solid, since cards cross as they slide
         let body = div()
-            .w_full()
-            .px(u(PAD))
+            .w(u(self.installed_w))
+            .h_full()
+            .p(u(12.))
+            .flex()
+            .flex_col()
+            .gap(u(10.))
+            .rounded(u(10.))
+            .border_1()
+            .border_color(rgb(RULE))
+            .bg(rgb(BG))
             .child(
                 div()
-                    .w_full()
-                    .py(u(14.))
                     .flex()
-                    .gap_4()
-                    .border_b_1()
-                    .border_color(rgb(RULE))
+                    .items_center()
+                    .gap_3()
                     .child(icon)
                     .child(
                         div()
@@ -556,28 +573,13 @@ impl Catalog {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(u(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap_3()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(e.name.clone()))
-                                    .child(
-                                        div()
-                                            .font_family(crate::fonts::mono())
-                                            .text_size(u(12.))
-                                            .text_color(rgb(FAINT))
-                                            .child(if multi { format!("v{have}") } else { format!("{} · v{have}", e.langs.join(" ")) }),
-                                    ),
-                            )
-                            .children(error.map(|err| div().text_size(u(13.)).text_color(rgb(crate::theme::BAD)).child(err))),
+                            .gap(u(2.))
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(e.name.clone()))
+                            .child(div().truncate().font_family(crate::fonts::mono()).text_size(u(12.)).text_color(rgb(FAINT)).child(note)),
                     )
-                    .children(update)
-                    .child(pin)
-                    .children(settings)
-                    .child(remove),
+                    .child(div().flex_none().flex().items_center().gap(u(6.)).children(update).child(pin).children(settings).child(remove)),
             )
+            .children(error.map(|err| div().text_size(u(13.)).text_color(rgb(crate::theme::BAD)).child(err)))
             .into_any_element();
         self.moves.slide(&row_key(&e), &e.pkg, BG, body)
     }
@@ -681,7 +683,17 @@ impl Catalog {
                     .children(button)
                     .into_any_element()
             }
-            Some(Item::Installed(i)) => self.installed_row(i, cx),
+            Some(Item::Installed(r)) => {
+                let cols = self.installed_cols;
+                let cards: Vec<AnyElement> = (r * cols..((r + 1) * cols).min(self.installed.len()))
+                    .map(|i| {
+                        let card = self.installed_card(i, cx);
+                        // A flex slot, so cards in a row end level
+                        self.installed_flow.piece(i, div().w(u(self.installed_slot)).flex_none().flex().child(card)).into_any_element()
+                    })
+                    .collect();
+                div().flex().gap(u(GAP)).px(u(PAD)).pb(u(GAP)).children(cards).into_any_element()
+            }
             Some(Item::Row(r)) => {
                 let cards: Vec<AnyElement> =
                     (r * self.cols..((r + 1) * self.cols).min(self.available.len())).map(|i| { let card = self.card(i, cx); self.flow.card(i, self.slot_w, card).into_any_element() }).collect();
@@ -809,11 +821,14 @@ impl Render for Catalog {
             self.installed.sort_by_key(|e| (!pins.contains(&e.pkg), order.iter().position(|p| *p == e.pkg).unwrap_or(usize::MAX)));
             self.built_list = Some(list_key);
         }
-        // An installed row is 73 tall
-        let at: Vec<(String, f32)> = self.installed.iter().enumerate().map(|(i, e)| (row_key(e), i as f32 * 73.)).collect();
-        self.moves.step(&self.store.read(cx).prefs().pinned, at);
         let width = gpui::px(crate::content_width(window));
         (self.cols, self.slot_w) = grid(width.into(), PAD, GAP, CARD_MIN);
+        (self.installed_cols, self.installed_slot) = grid(width.into(), PAD, GAP, INSTALLED_MIN);
+        use crate::scrollbar::line;
+        let card = (line(14.) + line(12.) + u(2.)).max(u(40.)) + u(24. + GAP) + gpui::px(2.);
+        let (cols, across, down) = (self.installed_cols, self.installed_slot + GAP, f32::from(card) / crate::zoom());
+        let at = self.installed.iter().enumerate().map(|(i, e)| (row_key(e), ((i % cols) as f32 * across, (i / cols) as f32 * down)));
+        self.moves.step(&self.store.read(cx).prefs().pinned, at);
         let (lang, nsfw) = (self.lang.clone(), self.nsfw);
         let top = &self.top_langs.clone();
 
@@ -828,7 +843,7 @@ impl Render for Catalog {
         if !self.installed.is_empty() {
             items.push(Item::Label(Section::Installed));
             if self.installed_open {
-                items.extend((0..self.installed.len()).map(Item::Installed));
+                items.extend((0..self.installed.len().div_ceil(self.installed_cols)).map(Item::Installed));
             }
         }
         items.push(Item::Label(Section::Available));
@@ -838,13 +853,10 @@ impl Render for Catalog {
             }
             items.extend((0..self.available.len().div_ceil(self.cols)).map(Item::Row));
         }
-        use crate::scrollbar::line;
-        let card = (line(14.) + line(12.) + u(2.)).max(u(40.)) + u(24. + GAP) + gpui::px(2.);
         let tall = {
             let all = items.iter().fold(gpui::px(0.), |sum, i| {
                 sum + match i {
                     Item::Label(_) => u(64.),
-                    Item::Installed(_) => u(72.) + gpui::px(1.),
                     _ => card,
                 }
             });
@@ -861,6 +873,10 @@ impl Render for Catalog {
         let before: Vec<usize> = self.flow.before().into_iter().filter(|&i| i < self.available.len()).collect();
         let leaving = before.into_iter().map(|i| (i, self.card(i, cx).into_any_element())).collect();
         let leaving = self.flow.leaving(leaving);
+        self.installed_w = self.installed_flow.begin(self.installed_cols, self.installed_slot, GAP, card);
+        let before: Vec<usize> = self.installed_flow.before().into_iter().filter(|&i| i < self.installed.len()).collect();
+        let installed_leaving = before.into_iter().map(|i| (i, self.installed_card(i, cx))).collect();
+        let installed_leaving = self.installed_flow.leaving(installed_leaving);
         let this = cx.entity();
         let on_repos = self.tabs.selected == 1;
 
@@ -913,7 +929,7 @@ impl Render for Catalog {
                             div().relative().h_full().w(width + crate::flow::spill()).child(list(self.list.clone(), move |ix, _, cx| {
                                 let item = this.update(cx, |this, cx| this.item(ix, cx));
                                 div().w(width).child(item).into_any_element()
-                            }).size_full()).children(leaving),
+                            }).size_full()).children(leaving).children(installed_leaving),
                         )
                         .child(crate::scrollbar((self.list.clone(), tall))),
                 )

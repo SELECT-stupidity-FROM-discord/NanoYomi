@@ -46,19 +46,19 @@ const MOVE: std::time::Duration = std::time::Duration::from_millis(320);
 #[derive(Default)]
 pub(crate) struct Reflow {
     pins: Option<Vec<String>>,
-    at: std::collections::HashMap<String, f32>,
-    from: std::collections::HashMap<String, f32>,
+    at: std::collections::HashMap<String, (f32, f32)>,
+    from: std::collections::HashMap<String, (f32, f32)>,
     changed: Vec<String>,
     moves: usize,
     since: Option<std::time::Instant>,
 }
 
 impl Reflow {
-    pub(crate) fn step(&mut self, pins: &[String], rows: impl IntoIterator<Item = (String, f32)>) {
-        let rows: std::collections::HashMap<String, f32> = rows.into_iter().collect();
+    pub(crate) fn step(&mut self, pins: &[String], rows: impl IntoIterator<Item = (String, (f32, f32))>) {
+        let rows: std::collections::HashMap<String, (f32, f32)> = rows.into_iter().collect();
         if let Some(old) = self.pins.as_ref().filter(|old| old.as_slice() != pins) {
             self.changed = old.iter().filter(|p| !pins.contains(p)).chain(pins.iter().filter(|p| !old.contains(p))).cloned().collect();
-            self.from = rows.iter().filter_map(|(k, y)| Some((k.clone(), self.at.get(k)? - y))).collect();
+            self.from = rows.iter().filter_map(|(k, (x, y))| self.at.get(k).map(|old| (k.clone(), (old.0 - x, old.1 - y)))).collect();
             self.moves += 1;
             self.since = Some(std::time::Instant::now());
         } else if self.since.is_some_and(|t| t.elapsed() > MOVE) {
@@ -71,16 +71,16 @@ impl Reflow {
 
     /// The row that was just pinned or unpinned travels above the others on a solid background
     pub(crate) fn slide(&self, key: &str, pkg: &str, bg: u32, row: AnyElement) -> AnyElement {
-        let dy = self.from.get(key).copied().unwrap_or(0.);
+        let (dx, dy) = self.from.get(key).copied().unwrap_or_default();
         // Ends a little early so the row is back in the list, and clipped by it, when the slide stops
-        let lifted = dy != 0. && self.changed.iter().any(|p| p == pkg) && self.since.is_some_and(|t| t.elapsed() + std::time::Duration::from_millis(40) < MOVE);
+        let lifted = (dx, dy) != (0., 0.) && self.changed.iter().any(|p| p == pkg) && self.since.is_some_and(|t| t.elapsed() + std::time::Duration::from_millis(40) < MOVE);
         let moving = div()
             .flex_none()
             .relative()
             .rounded(u(7.))
             .when(lifted, |d| d.bg(rgb(bg)))
             .child(row)
-            .with_animation(SharedString::from(format!("move-{key}-{}", self.moves)), Animation::new(MOVE).with_easing(gpui::ease_in_out), move |d, t| d.top(u(dy * (1. - t))));
+            .with_animation(SharedString::from(format!("move-{key}-{}", self.moves)), Animation::new(MOVE).with_easing(gpui::ease_in_out), move |d, t| d.left(u(dx * (1. - t))).top(u(dy * (1. - t))));
         if lifted { gpui::deferred(moving).with_priority(1).into_any_element() } else { moving.into_any_element() }
     }
 }
@@ -259,10 +259,10 @@ impl Root {
         let mut at = vec![];
         for (i, (id, _)) in keys.iter().enumerate() {
             if divided && i == pinned {
-                at.push((String::new(), y));
+                at.push((String::new(), (0., y)));
                 y += divider_h + 2.;
             }
-            at.push((id.clone(), y));
+            at.push((id.clone(), (0., y)));
             y += 34.;
         }
         self.side_moves.step(&pins, at);
@@ -510,13 +510,13 @@ mod tests {
 
     #[test]
     fn rows_slide_from_where_they_were_only_on_a_pin_change() {
-        let rows = |a: &str, b: &str| [(a.to_string(), 0.), (b.to_string(), 34.)];
+        let rows = |a: &str, b: &str| [(a.to_string(), (0., 0.)), (b.to_string(), (100., 34.))];
         let mut r = Reflow::default();
         r.step(&[], rows("one", "two"));
         r.step(&[], rows("two", "one"));
         assert!(r.from.is_empty(), "dragging a row doesn't slide");
         r.step(&["one".into()], rows("one", "two"));
-        assert_eq!((r.from["one"], r.from["two"]), (34., -34.));
+        assert_eq!((r.from["one"], r.from["two"]), ((100., 34.), (-100., -34.)));
         assert_eq!(r.changed, ["one"]);
     }
 
