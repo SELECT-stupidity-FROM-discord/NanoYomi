@@ -97,6 +97,12 @@ fn set_sidebar_width(w: f32) {
 /// The series panel's width once it stops sliding
 static PANEL: AtomicU32 = AtomicU32::new(0);
 
+static EXT_BANNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn ext_banner_visible() -> bool {
+    EXT_BANNER.load(Ordering::Relaxed)
+}
+
 /// The page width after a slide, so grids reflow once
 pub fn content_width(window: &Window) -> f32 {
     let panel = f32::from_bits(PANEL.load(Ordering::Relaxed));
@@ -591,6 +597,7 @@ struct Root {
     /// An extension's view that wants a tap, by its view id.
     ext_check: Option<(i64, Entity<challenge::Check>, Subscription)>,
     banner: Entity<update::Banner>,
+    ext_updates_dismissed: std::collections::HashSet<(String, String)>,
     /// The series panel that's sliding shut, kept until it's out of sight.
     closing: Option<Entity<MangaView>>,
     /// The last slide of the panel, and of the sidebar
@@ -628,8 +635,11 @@ impl Root {
             cx.subscribe_in(&menu, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&menu, window, |this, _, ev: &saved::OpenSaved, window, cx| this.open_saved(ev, window, cx)),
             cx.subscribe_in(&menu, window, |this, _, ev: &Resume, window, cx| this.resume(ev, window, cx)),
+            cx.observe(&registry, |this, _, cx| {
+                this.sync_nsfw(cx);
+                cx.notify();
+            }),
             cx.subscribe(&menu, |this, _, ev: &menu::Select, cx| this.library.update(cx, |l, cx| l.pick_first((ev.0.clone(), ev.1.clone()), cx))),
-            cx.observe(&registry, |this, _, cx| this.sync_nsfw(cx)),
             cx.subscribe_in(&browse, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &OpenManga, window, cx| this.open_manga(ev, window, cx)),
             cx.subscribe_in(&global, window, |this, _, ev: &global::SeeAll, window, cx| {
@@ -667,7 +677,29 @@ impl Root {
             }
         })
         .detach();
-        let mut root = Root { cache, store, registry, tab, library, browse, global, catalog: None, history: None, saved: None, settings: None, manga: None, migrate: None, reader: None, menu, palette: None, check: None, check_sub: None, ext_check: None, banner, closing: None, panel_slide: 0, sidebar_slide: 0, pin_menu: None, side_moves: Default::default(), side_scroll: Default::default(), icons: Default::default(), focus, _subs: subs };
+        let registry_bg = registry.clone();
+        let store_bg = store.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            let _ = cx.update(|cx| {
+                let (off, last, repos) = {
+                    let s = store_bg.read(cx);
+                    let p = s.prefs();
+                    (p.ext_updates_off, p.last_ext_update_check, s.repos().to_vec())
+                };
+                let day_ms: i64 = 24 * 60 * 60 * 1000;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if off || now_ms - last < day_ms || repos.is_empty() {
+                    return;
+                }
+                registry_bg.update(cx, |r, cx| r.refresh_index_daily(store_bg.clone(), cx));
+            });
+        })
+        .detach();
+        let mut root = Root { cache, store, registry, tab, library, browse, global, catalog: None, history: None, saved: None, settings: None, manga: None, migrate: None, reader: None, menu, palette: None, check: None, check_sub: None, ext_check: None, banner, ext_updates_dismissed: Default::default(), closing: None, panel_slide: 0, sidebar_slide: 0, pin_menu: None, side_moves: Default::default(), side_scroll: Default::default(), icons: Default::default(), focus, _subs: subs };
         // Start the same way tabs switch, so each screen's events are heard
         root.show(tab, window, cx);
         root
@@ -863,6 +895,126 @@ impl Root {
         self.check.iter().chain(self.ext_check.iter().map(|c| &c.1)).any(|c| c.read(cx).is_open())
     }
 
+    fn extension_update_banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        EXT_BANNER.store(false, Ordering::Relaxed);
+        if self.tab == Tab::Extensions
+            || self.store.read(cx).prefs().ext_updates_off
+            || self.migrate.is_some()
+            || self.checking(cx)
+            || update::pending(self.store.read(cx)).is_some()
+        {
+            return None;
+        }
+     let (todo, running) = self.registry.read(cx).updates();
+     let failed = self.registry.read(cx).update_errors.len();
+     if todo.is_empty() && running == 0 && failed == 0 {
+         return None;
+     }
+     let updating = todo.is_empty() && running > 0;
+     let show_error = failed > 0 && !updating;
+     if !updating
+         && !show_error
+         && todo.iter().all(|e| {
+             self.ext_updates_dismissed
+                 .contains(&(e.pkg.clone(), e.version.clone()))
+         })
+     {
+         return None;
+     }
+     let count = todo.len();
+     let label = if show_error {
+         if failed == 1 { "1 extension failed to update".to_string() } else { format!("{failed} extensions failed to update") }
+     } else if updating {
+         "Updating extensions…".to_string()
+     } else if count == 1 {
+         "1 extension update available".to_string()
+     } else {
+         format!("{count} extension updates available")
+     };
+     EXT_BANNER.store(true, Ordering::Relaxed);
+        Some(
+            div()
+                .id("ext-update-banner")
+                .absolute()
+                .bottom(u(24. + library::bar_room()))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap(u(18.))
+                        .h(u(48.))
+                        .pl(u(20.))
+                        .pr(u(12.))
+                        .when(updating, |d| d.pr(u(20.)))
+                        .rounded(u(12.))
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .text_size(u(13.))
+                        .child(div().flex_none().size(u(8.)).rounded_full().bg(rgb(ACCENT)))
+                        .child(div().text_color(rgb(TEXT)).whitespace_nowrap().child(label))
+                        .when(!updating, |d| {
+                            d.child(
+                                div()
+                                    .id("ext-update-dismiss")
+                                    .px(u(8.))
+                                    .py(u(4.))
+                                    .rounded(u(8.))
+                                    .cursor_pointer()
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.text_color(rgb(TEXT)).bg(rgb(HOVER)))
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let (todo, _) = this.registry.update(cx, |r, _| {
+                                            r.update_errors.clear();
+                                            r.updates()
+                                        });
+                                        this.ext_updates_dismissed.extend(
+                                            todo.into_iter().map(|e| (e.pkg, e.version)),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("ext-update-all")
+                                    .h(u(30.))
+                                    .px(u(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(u(8.))
+                                    .cursor_pointer()
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(theme::ON_ACCENT))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .hover(|s| s.bg(rgb(ACCENT_TEXT)))
+                                    .child(if show_error { "View in Extensions" } else { "Update all" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if show_error {
+                                            this.show(Tab::Extensions, window, cx);
+                                        } else {
+                                            let (todo, _) = this.registry.read(cx).updates();
+                                            this.registry.update(cx, |r, cx| {
+                                                for ext in todo {
+                                                    r.install(ext, cx);
+                                                }
+                                            });
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         window.set_rem_size(u(16.));
         self.set_theme(cx);
@@ -956,6 +1108,7 @@ impl Root {
             .children(self.check.clone())
             .children(self.ext_check.as_ref().map(|c| c.1.clone()))
             .children((!self.checking(cx)).then(|| self.banner.clone()))
+            .children(self.extension_update_banner(cx))
     }
 }
 
