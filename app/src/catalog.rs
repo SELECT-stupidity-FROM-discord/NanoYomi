@@ -406,19 +406,8 @@ impl Catalog {
             .into_any_element()
     }
 
-    /// Every language the extension offers has its own settings, enabled ones first.
     fn open_settings(&mut self, pkg: &str, site: Option<&str>, cx: &mut Context<Self>) {
-        let registry = self.registry.read(cx);
-        let enabled = registry.enabled_languages(pkg, self.store.read(cx));
-        let mut infos: Vec<_> = registry.sources.iter().filter(|s| s.pkg == pkg && site.is_none_or(|n| extensions::site_of(&s.name) == n)).cloned().collect();
-        infos.sort_by_key(|s| (!enabled.contains(&s.lang), s.lang.clone()));
-        let sources: Vec<_> = infos.iter().filter_map(|s| registry.source(&s.id)).collect();
-        if sources.is_empty() {
-            return;
-        }
-        let store = self.store.clone();
-        let (pkg, shown, shared) = (pkg.to_string(), enabled, site.is_some());
-        let view = cx.new(|cx| crate::ext_settings::ExtSettings::new(sources, shown, shared, pkg, store, cx));
+        let Some(view) = crate::ext_settings::ExtSettings::open(&self.registry, &self.store, pkg, site, None, cx) else { return };
         let sub = cx.subscribe(&view, |this, _, _: &crate::ext_settings::Close, cx| {
             this.settings = None;
             cx.notify();
@@ -474,17 +463,7 @@ impl Catalog {
     }
 
     fn updates(&self, cx: &Context<Self>) -> (Vec<Ext>, usize) {
-        let registry = self.registry.read(cx);
-        let mut seen = HashSet::new();
-        let (mut todo, mut running) = (vec![], 0);
-        for e in &self.installed {
-            let have = registry.versions.get(&e.pkg).map_or(e.version.as_str(), |v| v.as_str());
-            if !e.is_update_over(have) || !seen.insert(e.pkg.as_str()) {
-                continue;
-            }
-            if registry.busy.contains(&e.pkg) { running += 1 } else { todo.push(e.clone()) }
-        }
-        (todo, running)
+        self.registry.read(cx).updates()
     }
 
     fn update_all_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -516,9 +495,14 @@ impl Catalog {
         let langs = registry.languages(&e.pkg);
         let multi = langs.len() > 1;
         // Drop the stack trace the host adds.
-        let error = registry.errors.get(&e.pkg).map(|err| format!("Couldn't load: {}", err.lines().next().unwrap_or(err)));
+        let error = registry
+            .update_errors
+            .get(&e.pkg)
+            .map(|err| ("Update failed", err))
+            .or_else(|| registry.errors.get(&e.pkg).map(|err| ("Couldn't load", err)))
+            .map(|(what, err)| format!("{what}: {}", err.lines().next().unwrap_or(err)));
         let have = registry.versions.get(&e.pkg).cloned().unwrap_or_else(|| e.version.clone());
-        let update = e.is_update_over(&have).then(|| {
+        let update = (registry.same_key(&e) && e.is_update_over(&have)).then(|| {
             let id = SharedString::from(format!("up-{}", row_key(&e)));
             if registry.busy.contains(&e.pkg) {
                 small_button(id, "Updating…", false).opacity(0.6)

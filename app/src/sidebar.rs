@@ -6,6 +6,8 @@ use gpui::{Animation, AnimationExt, AnimationPhase, SpringAnimation, SpringConfi
 
 pub const WIDE: f32 = 232.;
 pub const NARROW: f32 = 64.;
+/// Under this height the sources would get less than two rows
+const SHORT: f32 = 620.;
 
 struct Tip(SharedString);
 
@@ -225,7 +227,7 @@ impl Root {
         gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(u(8.)).child(menu)).with_priority(2).into_any_element()
     }
 
-    pub(crate) fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.store.read(cx).prefs().sidebar_collapsed;
         let in_screen = self.migrate.is_none();
         let sources = self.registry.read(cx).browsable(self.store.read(cx));
@@ -430,6 +432,44 @@ impl Root {
         let (from, to) = if narrow { (WIDE, NARROW) } else { (NARROW, WIDE) };
         let w = from + (to - from) * crate::flow::progress_of(self.sidebar_slide);
         set_sidebar_width(to);
+        let short = f32::from(titlebar::viewport(window).height) < SHORT * zoom();
+        let reading = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(u(2.))
+            .when(!narrow, |d| d.child(label("READING")))
+            .child(nav(Tab::Library, "書庫", "Library", cx))
+            .child(nav(Tab::Updates, "新着", "Updates", cx))
+            .child(nav(Tab::History, "履歴", "History", cx))
+            .child(nav(Tab::Saved, "取得", "Downloaded", cx));
+        let title = (!narrow && !source_rows.is_empty()).then(|| label(if pinned > 0 { "PINNED" } else { "SOURCES" }));
+        let rows = div().id("side-sources").flex().flex_col().gap(u(2.)).children(source_rows);
+        let pages = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(u(2.))
+            .child(nav(Tab::Downloads, "保存", "Downloads", cx))
+            .child(nav(Tab::Extensions, "拡張", "Extensions", cx))
+            .child(nav(Tab::Settings, "設定", "Settings", cx));
+        let middle = div().flex_1().min_h_0().flex().flex_col();
+        let middle = if short {
+            // One list, as two inside each other scroll together
+            let sources = div().flex_grow_1().flex_shrink_0().children(title).child(rows);
+            middle.child(div().id("side-all").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side_scroll).flex().flex_col().gap(u(18.)).child(reading).child(sources).child(pages))
+                .child(crate::scrollbar::scrollbar_beside(self.side_scroll.clone()))
+        } else {
+            let sources = div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(title)
+                .child(rows.flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side_scroll))
+                .child(crate::scrollbar::scrollbar_beside(self.side_scroll.clone()));
+            middle.gap(u(18.)).child(reading).child(sources).child(pages)
+        };
         crate::theme::side(div(), false)
             .flex_none()
             .overflow_hidden()
@@ -442,39 +482,7 @@ impl Root {
             .pb(u(14.))
             .child(brand)
             .child(search)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(u(2.))
-                    .when(!narrow, |d| d.child(label("READING")))
-                    .child(nav(Tab::Library, "書庫", "Library", cx))
-                    .child(nav(Tab::Updates, "新着", "Updates", cx))
-                    .child(nav(Tab::History, "履歴", "History", cx))
-                    .child(nav(Tab::Saved, "取得", "Downloaded", cx)),
-            )
-            .when(source_rows.is_empty(), |d| d.child(div().flex_1()))
-            .when(!source_rows.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .when(!narrow, |d| d.child(label(if pinned > 0 { "PINNED" } else { "SOURCES" })))
-                        .child(div().id("side-sources").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side_scroll).flex().flex_col().gap(u(2.)).children(source_rows))
-                        .child(crate::scrollbar::scrollbar_beside(self.side_scroll.clone())),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(u(2.))
-                    .child(nav(Tab::Downloads, "保存", "Downloads", cx))
-                    .child(nav(Tab::Extensions, "拡張", "Extensions", cx))
-                    .child(nav(Tab::Settings, "設定", "Settings", cx)),
-            )
+            .child(middle)
             .child(
                 div()
                     .pt(u(8.))

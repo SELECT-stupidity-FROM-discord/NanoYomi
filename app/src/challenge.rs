@@ -17,7 +17,9 @@ use std::time::Duration;
 const PAGE_PASSED_JS: &str = r#"(() => {
   const challenge = /just a moment|attention required|un instant/i.test(document.title || '')
     || !!document.querySelector('#challenge-form, #challenge-running, #challenge-stage, #cf-challenge-running, [name="cf-turnstile-response"]');
-  return document.readyState === 'complete' && !challenge && !!document.body && document.body.innerText.trim().length > 0;
+  // A picture has no words, and a check is always a page.
+  const loaded = document.contentType !== 'text/html' || !!document.body && document.body.innerText.trim().length > 0;
+  return document.readyState === 'complete' && !challenge && loaded;
 })()"#;
 
 /// The checkbox as [left, top, width, height], or [] once it's solved.
@@ -260,10 +262,12 @@ impl Check {
                     return;
                 }
                 // This errors once the panel is gone, which means the user closed it.
-                let Ok(cookies) = this.update(cx, |this: &mut Check, _| this.webview.cookies_for_url(&url)) else {
+                let Ok(webview) = this.update(cx, |this: &mut Check, _| this.webview.clone()) else {
                     break;
                 };
-                let cookies = cookies.unwrap_or_default();
+                // Read with the app unlocked, so it doesn't miss frames
+                let cookies = crate::webviews::cookies_for(&webview, &url);
+                drop(webview);
                 if sign_in {
                     last = cookies;
                     continue;
@@ -552,7 +556,7 @@ impl Render for Check {
                 .id("check-pill")
                 .occlude()
                 .absolute()
-                .bottom(u(if crate::update::pending(self.store.read(cx)).is_some() { 24. + 52. } else { 24. }))
+                .bottom(u(if crate::update::pending(self.store.read(cx)).is_some() || crate::ext_banner_visible() { 24. + 52. } else { 24. }))
                 .right(u(24.))
                 .h(u(40.))
                 .pl(u(16.))

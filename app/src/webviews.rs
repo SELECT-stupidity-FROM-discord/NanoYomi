@@ -218,33 +218,54 @@ pub fn is_webview_window(cx: &App, id: gpui::WindowId) -> bool {
     cx.windows().iter().any(|w| w.window_id() == id && w.downcast::<WebViewHost>().is_some())
 }
 
+/// The cookies the browser sends to `url`.
+pub fn cookies_for(wv: &wry::WebView, url: &str) -> Vec<wry::cookie::Cookie<'static>> {
+    // On macOS wry misses those a parent site set.
+    #[cfg(target_os = "macos")]
+    return wv.cookies().unwrap_or_default().into_iter().filter(|c| c.domain().is_some_and(|d| covers(d, url))).collect();
+    #[cfg(not(target_os = "macos"))]
+    wv.cookies_for_url(url).unwrap_or_default()
+}
+
+/// Whether `url` is on `domain` or a subdomain of it.
+#[cfg(any(target_os = "macos", test))]
+fn covers(domain: &str, url: &str) -> bool {
+    let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':', '?', '#']).next()).unwrap_or_default();
+    host.strip_suffix(domain).is_some_and(|sub| !host.is_empty() && (sub.is_empty() || sub.ends_with('.')))
+}
+
+/// Each view's address and its cookies
+fn cookies_of(views: &[Rc<wry::WebView>]) -> Vec<(String, Vec<String>)> {
+    let read = |wv: &Rc<wry::WebView>| {
+        let url = wv.url().ok()?;
+        let cookies = cookies_for(wv, &url).iter().map(|c| c.to_string()).collect();
+        Some((url, cookies))
+    };
+    views.iter().filter_map(read).collect()
+}
+
 impl WebViewHost {
     fn new(host: Arc<Host>, cx: &mut Context<Self>) -> Self {
         // Android has one cookie store, so extensions expect to read the cookies their views were given.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                let Ok((host, fresh)) = this.update(cx, |this: &mut Self, _| (this.host.clone(), this.new_cookies())) else { break };
-                for (url, cookies) in fresh {
-                    let _ = host.set_cookies(&url, cookies).await;
+                let Ok((host, views)) = this.update(cx, |this: &mut Self, _| (this.host.clone(), this.views.values().cloned().collect::<Vec<_>>())) else { break };
+                // Reading runs the event loop, and a locked app would miss frames
+                let found = cookies_of(&views);
+                drop(views);
+                for (url, mut cookies) in found {
+                    if this.update(cx, |this: &mut Self, _| cookies.retain(|c| this.known_cookies.insert(c.clone()))).is_err() {
+                        return;
+                    }
+                    if !cookies.is_empty() {
+                        let _ = host.set_cookies(&url, cookies).await;
+                    }
                 }
             }
         })
         .detach();
         WebViewHost { host, views: HashMap::new(), presented: None, known_cookies: HashSet::new() }
-    }
-
-    /// Cookies set or changed in a view since the last look, by the view's address.
-    fn new_cookies(&mut self) -> Vec<(String, Vec<String>)> {
-        self.views
-            .values()
-            .filter_map(|wv| {
-                let url = wv.url().ok()?;
-                let cookies = wv.cookies_for_url(&url).ok()?;
-                let fresh: Vec<String> = cookies.iter().map(|c| c.to_string()).filter(|c| self.known_cookies.insert(c.clone())).collect();
-                (!fresh.is_empty()).then_some((url, fresh))
-            })
-            .collect()
     }
 
     fn event(&self, view: i64, kind: &str, mut fields: Value) {
@@ -411,6 +432,11 @@ impl WebViewHost {
                 };
                 let _ = wv.evaluate_script(&js);
             }
+            // Answers like eval, but the page can't see it.
+            "read" => {
+                let (host, cb) = (self.host.clone(), msg["cb"].clone());
+                read_page(wv, &s("script"), move |r| host.notify(&json!({ "wvEvent": "eval", "view": view, "cb": cb, "value": r })));
+            }
             "addInterface" => {
                 // window.<name>.<method>(...args) calls the Java object's @JavascriptInterface method.
                 let name = Value::from(s("name"));
@@ -503,7 +529,7 @@ impl WebViewHost {
 pub(crate) mod native {
     use objc2::MainThreadOnly;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindowCollectionBehavior};
     use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL};
     use objc2_web_kit::{
         WKContentRuleList, WKContentRuleListStore, WKInactiveSchedulingPolicy, WKUserContentController,
@@ -677,6 +703,8 @@ pub(crate) mod native {
         if let Some(w) = wv.webview().window() {
             w.setAlphaValue(0.);
             w.setIgnoresMouseEvents(true);
+            // Or macOS may give it a black space of its own
+            w.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenAuxiliary);
             w.orderBack(None);
         }
     }
@@ -1253,5 +1281,14 @@ mod tests {
         assert!(c.contains(r#"location.origin === "https://comix.to""#));
         assert!(c.contains(r#"location.hostname.endsWith('.' + "example.com")"#));
         assert_eq!(super::origin_check(&[]), "false");
+    }
+
+    #[test]
+    fn a_site_shares_cookies_with_its_subdomains() {
+        assert!(super::covers("example.com", "https://example.com/"));
+        assert!(super::covers("example.com", "https://cdn.example.com:8443/1.jpg"));
+        assert!(!super::covers("cdn.example.com", "https://example.com/"));
+        assert!(!super::covers("example.com", "https://notexample.com/"));
+        assert!(!super::covers("example.com", "about:blank"));
     }
 }

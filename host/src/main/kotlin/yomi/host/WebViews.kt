@@ -70,6 +70,15 @@ object WebViews {
     fun unregister(view: WebView) { views.remove(view.id) }
     fun callback(cb: ValueCallback<String>): Long = nextCallback.getAndIncrement().also { callbacks[it] = cb }
 
+    /** Like evaluateJavascript, but the page can't see it. */
+    fun read(view: WebView, script: String, done: (String) -> Unit) {
+        val cb = callback { done(it) }
+        send("read", view.id) {
+            put("script", script)
+            put("cb", cb)
+        }
+    }
+
     fun cssWidth(v: WebView): Int = sizeOr(v.width, v.resources.displayMetrics.widthPixels, v)
     fun cssHeight(v: WebView): Int = sizeOr(v.height, v.resources.displayMetrics.heightPixels, v)
     private fun sizeOr(px: Int, fallback: Int, v: WebView) = ((if (px > 0) px else fallback) / v.resources.displayMetrics.density).toInt()

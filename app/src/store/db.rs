@@ -83,6 +83,8 @@ const MIGRATIONS: &[&str] = &[
     ",
     "ALTER TABLE categories ADD COLUMN modified INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE series ADD COLUMN reader_zoom REAL;",
+    "ALTER TABLE series ADD COLUMN auto_download INTEGER;",
+    "ALTER TABLE series ADD COLUMN custom_cover TEXT;",
 ];
 
 const SCHEMA: &str = "
@@ -95,7 +97,7 @@ CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access TEXT NO
 CREATE TABLE IF NOT EXISTS series (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, manga TEXT NOT NULL,
     in_library INTEGER NOT NULL, added_at INTEGER NOT NULL, scanlators_chosen INTEGER NOT NULL, independent_chapters INTEGER NOT NULL,
-    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, reader_zoom REAL);
+    history_cleared_at INTEGER NOT NULL, read_url TEXT, read_name TEXT, read_page INTEGER, read_pages INTEGER, read_at INTEGER, reader_zoom REAL, auto_download INTEGER, custom_cover TEXT);
 CREATE INDEX IF NOT EXISTS series_pos ON series(pos);
 CREATE TABLE IF NOT EXISTS chapters (key TEXT PRIMARY KEY REFERENCES series(key) ON DELETE CASCADE, list TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_scanlators (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, pos INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, pos)) WITHOUT ROWID;
@@ -209,14 +211,17 @@ fn settings(d: &Data) -> Settings {
             ("reader_zoom", real(p.reader_zoom)),
             ("sidebar_collapsed", flag(p.sidebar_collapsed)),
             ("auto_download", flag(p.auto_download)),
+            ("auto_by_category", flag(p.auto_by_category)),
             ("reader_fullscreen", flag(p.reader_fullscreen)),
             ("chapters_oldest_first", flag(p.chapters_oldest_first)),
             ("hide_cover_hero", flag(p.hide_cover_hero)),
             ("updates_off", flag(p.updates_off)),
+            ("ext_updates_off", flag(p.ext_updates_off)),
             ("migrate_skip_chapters", flag(p.migrate_skip_chapters)),
             ("migrate_skip_categories", flag(p.migrate_skip_categories)),
             ("migrate_delete_downloads", flag(p.migrate_delete_downloads)),
             ("last_update_check", int(p.last_update_check)),
+            ("last_ext_update_check", int(p.last_ext_update_check)),
             ("dismissed_update", text(&p.dismissed_update)),
             ("download_dir", text(&p.download_dir)),
             ("screenshot_dir", text(&p.screenshot_dir)),
@@ -271,6 +276,9 @@ fn settings(d: &Data) -> Settings {
     if !p.paused_categories.is_empty() {
         list("paused_categories", "", p.paused_categories.iter().map(|c| int(*c)).collect());
     }
+    if !p.auto_categories.is_empty() {
+        list("auto_categories", "", p.auto_categories.iter().map(|c| int(*c)).collect());
+    }
     if !d.renamed_categories.is_empty() {
         list("renamed_categories", "", d.renamed_categories.iter().map(|c| int(*c)).collect());
     }
@@ -322,14 +330,17 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
     p.reader_zoom = real("reader_zoom", p.reader_zoom);
     p.sidebar_collapsed = on("sidebar_collapsed", p.sidebar_collapsed);
     p.auto_download = on("auto_download", p.auto_download);
+    p.auto_by_category = on("auto_by_category", p.auto_by_category);
     p.reader_fullscreen = on("reader_fullscreen", p.reader_fullscreen);
     p.chapters_oldest_first = on("chapters_oldest_first", p.chapters_oldest_first);
     p.hide_cover_hero = on("hide_cover_hero", p.hide_cover_hero);
     p.updates_off = on("updates_off", p.updates_off);
+    p.ext_updates_off = on("ext_updates_off", p.ext_updates_off);
     p.migrate_skip_chapters = on("migrate_skip_chapters", p.migrate_skip_chapters);
     p.migrate_skip_categories = on("migrate_skip_categories", p.migrate_skip_categories);
     p.migrate_delete_downloads = on("migrate_delete_downloads", p.migrate_delete_downloads);
     p.last_update_check = num("last_update_check", p.last_update_check);
+    p.last_ext_update_check = num("last_ext_update_check", p.last_ext_update_check);
     p.dismissed_update = txt("dismissed_update", &p.dismissed_update);
     p.download_dir = txt("download_dir", &p.download_dir);
     p.screenshot_dir = txt("screenshot_dir", &p.screenshot_dir);
@@ -385,6 +396,11 @@ fn apply_settings(d: &mut Data, scalars: HashMap<String, Sql>, items: Vec<(Strin
             "paused_categories" => {
                 if let Sql::Integer(c) = value {
                     d.prefs.paused_categories.push(c);
+                }
+            }
+            "auto_categories" => {
+                if let Sql::Integer(c) = value {
+                    d.prefs.auto_categories.push(c);
                 }
             }
             "renamed_categories" => {
@@ -457,11 +473,11 @@ fn body(s: &mut Series) -> Res<String> {
 fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> {
     let read = s.progress.as_ref();
     tx.prepare_cached(
-        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, reader_zoom)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        "INSERT INTO series(key, pos, source, source_name, manga, in_library, added_at, scanlators_chosen, independent_chapters, history_cleared_at, read_url, read_name, read_page, read_pages, read_at, reader_zoom, auto_download, custom_cover)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(key) DO UPDATE SET pos = excluded.pos, source = excluded.source, source_name = excluded.source_name, manga = excluded.manga, in_library = excluded.in_library,
             added_at = excluded.added_at, scanlators_chosen = excluded.scanlators_chosen, independent_chapters = excluded.independent_chapters, history_cleared_at = excluded.history_cleared_at,
-            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, reader_zoom = excluded.reader_zoom",
+            read_url = excluded.read_url, read_name = excluded.read_name, read_page = excluded.read_page, read_pages = excluded.read_pages, read_at = excluded.read_at, reader_zoom = excluded.reader_zoom, auto_download = excluded.auto_download, custom_cover = excluded.custom_cover",
     )?
     .execute(params![
         key,
@@ -480,6 +496,8 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         read.map(|p| p.pages as i64),
         read.map(|p| p.at),
         s.reader_zoom,
+        s.auto_download,
+        s.custom_cover.as_deref(),
     ])?;
     for table in ["hidden_scanlators", "sent", "marks", "bookmarks", "chapter_progress", "series_categories", "sent_category_orders", "tracks"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE key = ?1"))?.execute([key])?;
@@ -672,7 +690,7 @@ impl Db {
         {
             let mut stmt = conn.prepare(
                 "SELECT s.key, s.source, s.source_name, s.manga, s.in_library, s.added_at, s.scanlators_chosen, s.independent_chapters, s.history_cleared_at,
-                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list, s.reader_zoom
+                        s.read_url, s.read_name, s.read_page, s.read_pages, s.read_at, c.list, s.reader_zoom, s.auto_download, s.custom_cover
                  FROM series s LEFT JOIN chapters c ON c.key = s.key ORDER BY s.pos",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -683,6 +701,8 @@ impl Db {
                 s.independent_chapters = r.get(7)?;
                 s.history_cleared_at = r.get(8)?;
                 s.reader_zoom = r.get(15)?;
+                s.auto_download = r.get(16)?;
+                s.custom_cover = r.get(17)?;
                 if let Some(chapter_url) = r.get::<_, Option<String>>(9)? {
                     s.progress = Some(Progress { chapter_url, chapter_name: r.get(10)?, page: r.get::<_, i64>(11)? as usize, pages: r.get::<_, i64>(12)? as usize, at: r.get(13)? });
                 }
@@ -948,6 +968,8 @@ mod tests {
             history_cleared_at: 13,
             chapter_progress: [("/full/c1".to_string(), ChapterProgress { page: 4, pages: 20 })].into(),
             reader_zoom: Some(1.75),
+            auto_download: Some(false),
+            custom_cover: Some("custom-1.png".into()),
         };
         Data {
             series: vec![series],
@@ -957,6 +979,8 @@ mod tests {
             solver_url: "http://solver".into(),
             page_cache_mb: Some(512),
             prefs: Prefs {
+                ext_updates_off: true,
+                last_ext_update_check: 19,
                 incognito: false,
                 host_heap_mb: Some(2048),
                 vertical_reader: true,
@@ -967,6 +991,8 @@ mod tests {
                 reader_zoom: Some(1.5),
                 sidebar_collapsed: true,
                 auto_download: true,
+                auto_by_category: true,
+                auto_categories: vec![0, 2],
                 fonts: [("ui".to_string(), "Inter".to_string())].into(),
                 reader_fullscreen: true,
                 chapters_oldest_first: true,
@@ -1108,6 +1134,23 @@ mod tests {
     }
 
     #[test]
+    fn custom_cover_round_trips_and_can_be_cleared() {
+        let path = dir("custom-cover").join("library.db");
+        let mut db = Db::new(path.clone());
+        let mut d = data();
+        d.series[0].custom_cover = Some("abc123.png".into());
+        db.save(d).unwrap();
+        let back = Db::new(path.clone()).load().unwrap().unwrap();
+        assert_eq!(back.series[0].custom_cover.as_deref(), Some("abc123.png"));
+        let mut db = Db::new(path.clone());
+        let mut loaded = db.load().unwrap().unwrap();
+        loaded.series[0].custom_cover = None;
+        db.save(loaded).unwrap();
+        let back = Db::new(path).load().unwrap().unwrap();
+        assert_eq!(back.series[0].custom_cover, None);
+    }
+
+    #[test]
     fn a_layout_2_database_still_loads() {
         let path = layout_2();
         let mut db = Db::new(path.clone());
@@ -1139,8 +1182,12 @@ mod tests {
         (expected.prefs.hide_cover_dim, expected.prefs.hide_cover_labels, expected.prefs.hide_cover_count) = (false, false, false);
         expected.prefs.last_chapter_check = 0;
         expected.prefs.launch_check_off = false;
+        expected.prefs.ext_updates_off = false;
+        expected.prefs.last_ext_update_check = 0;
         expected.prefs.paused_sources.clear();
         expected.prefs.paused_categories.clear();
+        expected.prefs.auto_by_category = false;
+        expected.prefs.auto_categories.clear();
         expected.categories[0].modified = 0;
         (expected.prefs.migrate_skip_chapters, expected.prefs.migrate_skip_categories, expected.prefs.migrate_delete_downloads) = (false, false, false);
         for l in expected.trackers.values_mut() {
@@ -1148,6 +1195,8 @@ mod tests {
         }
         let s = &mut expected.series[0];
         s.reader_zoom = None;
+        s.auto_download = None;
+        s.custom_cover = None;
         s.chapter_progress.clear();
         if let Some(p) = &s.progress {
             s.chapter_progress.insert(p.chapter_url.clone(), ChapterProgress { page: p.page, pages: p.pages });

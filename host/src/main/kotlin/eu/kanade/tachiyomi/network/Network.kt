@@ -123,10 +123,10 @@ private fun passedWithUnknownBrowser(host: String): Boolean {
 class CloudflareInterceptor : okhttp3.Interceptor {
     override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
         val req = chain.request()
-        if (BrowserFetch.handles(req.url.host) || passedWithUnknownBrowser(req.url.host)) return BrowserFetch.fetch(req)
-        val res = chain.proceed(req)
+        val inBrowser = BrowserFetch.handles(req.url.host) || passedWithUnknownBrowser(req.url.host)
+        val res = if (inBrowser) BrowserFetch.fetch(req) else chain.proceed(req)
         if (res.code in setOf(403, 503) && res.header("Server").orEmpty().startsWith("cloudflare") &&
-            (res.header("cf-mitigated") == "challenge" || res.header("Content-Type").orEmpty().startsWith("text/html"))
+            (res.header("cf-mitigated") == "challenge" || !inBrowser && res.header("Content-Type").orEmpty().startsWith("text/html"))
         ) {
             res.close()
             val ua = Injekt.get<NetworkHelper>().userAgents.forHost(req.url.host) ?: req.header("User-Agent") ?: NetworkHelper.USER_AGENT

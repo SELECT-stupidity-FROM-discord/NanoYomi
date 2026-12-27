@@ -519,7 +519,7 @@ impl Library {
                         }
                         let site = if details { &v["siteUrl"] } else { &manga["siteUrl"] };
                         store.follow_rename(&source.id, manga["url"].as_str().unwrap_or_default(), site.as_str(), &chapters, cx);
-                        let auto = store.prefs().auto_download;
+                        let auto = store.get(&source.id, manga["url"].as_str().unwrap_or_default()).is_some_and(|s| store.prefs().downloads(s));
                         store.update(&source.id, &source.name, &manga, cx, |s| {
                             let known: std::collections::HashSet<String> = s.chapters.iter().filter_map(|c| c["url"].as_str().map(str::to_string)).collect();
                             // Only when the list was known before, or a first check would download everything.
@@ -764,7 +764,16 @@ impl Library {
         let s = &self.series[ix];
         let source = self.registry.read(cx).source(&s.source);
         let url = s.manga["thumbnailUrl"].as_str().map(str::to_string);
-        self.covers.get(&self.cache, source.map(Fetch::Cover), url.as_deref(), |l: &mut Library| &mut l.covers, cx)
+        let custom = s.custom_cover.clone();
+        self.covers.get_custom(
+            &self.cache,
+            custom.as_deref(),
+            source.map(Fetch::Cover),
+            url.as_deref(),
+            None,
+            |l: &mut Library| &mut l.covers,
+            cx,
+        )
     }
 
     fn item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1028,6 +1037,8 @@ impl Library {
 
     fn line(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let i = self.shown[row];
+        // Keeps the first cover as far down as in the grid
+        let above = if row == 0 { 16. } else { 0. };
         let image = self.cover_of(i, cx);
         let badge_on = self.store.read(cx).prefs().download_badge;
         let on_disk = self.downloads_of(i, cx);
@@ -1076,7 +1087,7 @@ impl Library {
             )
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.card_menu(i, ev.position, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(i, ev, cx)));
-        div().w_full().px(u(PAD)).child(row).into_any_element()
+        div().w_full().px(u(PAD)).pt(u(above)).child(row).into_any_element()
     }
 
     /// The number a card shows follows the sort.

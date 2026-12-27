@@ -221,7 +221,9 @@ class Host {
             }
             // A browser with this user agent passed the challenge, so use it for the site from now on.
             "setUserAgent" -> {
-                Injekt.get<NetworkHelper>().userAgents.set(str("url").toHttpUrl().host, str("userAgent"))
+                val site = str("url").toHttpUrl().host
+                Injekt.get<NetworkHelper>().userAgents.set(site, str("userAgent"))
+                BrowserFetch.reopen(site)
                 JsonPrimitive(true)
             }
             // The site refuses OkHttp even with the browser's cookies, so its requests go through a browser view.
