@@ -567,7 +567,7 @@ impl Catalog {
 
     fn icon(&mut self, e: &Ext, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let registry = self.registry.read(cx);
-        let url = crate::extensions::displayed_icon(&registry.icons, &e.pkg, &e.icon_url);
+        let url = crate::icons::displayed_icon(&registry.icons, &e.pkg, &e.icon_url);
         let url = Some(url.as_str()).filter(|u| !u.is_empty());
         let dir = registry.data_dir().to_path_buf();
         let image = self.icons.get(

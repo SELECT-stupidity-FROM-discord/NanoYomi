@@ -12,6 +12,9 @@ use std::sync::Arc;
 // Fixed for now. Could scale with RAM.
 pub const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
+/// Icons bigger than this are rejected before they're read or decoded.
+pub const ICON_LIMIT: usize = 10 * 1024 * 1024;
+
 /// Pages up to this tall are drawn in one piece.
 const WHOLE_H: u32 = 4096;
 
@@ -165,6 +168,9 @@ pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Rejects images that expand past a small decode budget.
 pub fn valid(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > ICON_LIMIT {
+        return Err("image is too large".into());
+    }
     // AVIF decoding has no dimension or allocation limit, so it isn't allowed for icons.
     if image::guess_format(bytes).is_ok_and(|f| f == image::ImageFormat::Avif) {
         return Err("AVIF icons are not supported".into());
@@ -508,6 +514,11 @@ mod tests {
     #[test]
     fn valid_rejects_images_that_expand_past_the_budget() {
         assert!(valid(b"not an image").is_err());
+        assert!(
+            valid(&vec![0; ICON_LIMIT + 1])
+                .unwrap_err()
+                .contains("too large")
+        );
         assert!(
             valid(include_bytes!("../testdata/red.avif")).is_err(),
             "AVIF has no decode limit"

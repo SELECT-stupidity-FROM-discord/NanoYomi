@@ -1,21 +1,13 @@
 //! Extensions from the repos you add. A repo's signing key is pinned when you add it, and every jar is checked against it.
 //! Everything here blocks, so run it off the main thread.
 
+use crate::icons;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Digest;
-use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 /// Extensions installed before repos could be added came from keiyoushi, signed with this.
 const OLD_KEY: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
-const ICON_LIMIT: usize = 5 * 1024 * 1024;
-const ICON_TIMEOUT: Duration = Duration::from_secs(15);
-const ICON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Repo {
@@ -140,126 +132,6 @@ pub fn split_sites(sources: &[(String, String)]) -> Vec<String> {
         }
     }
     if split { sites } else { vec![] }
-}
-
-fn icons_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("icons")
-}
-
-fn is_url(s: &str) -> bool {
-    ["https://", "http://"].iter().any(|prefix| {
-        s.get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-    })
-}
-
-/// Only `<64 hex>.img` names inside `icons/` are managed pointers, normalized to lowercase.
-fn managed_hash(pointer: &str) -> Option<String> {
-    let name = pointer.strip_prefix("icons/")?.strip_suffix(".img")?;
-    (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| name.to_ascii_lowercase())
-}
-
-fn managed_icon(icons: &Path, pointer: &str) -> Option<PathBuf> {
-    managed_hash(pointer).map(|h| icons.join(format!("{h}.img")))
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-    let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.map_err(|e| e.to_string())
-}
-
-fn read_icon_file(path: &Path) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| {
-        if path.is_dir() {
-            format!("{}: not a file", path.display())
-        } else {
-            format!("{}: {e}", path.display())
-        }
-    })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{}: not a file", path.display()));
-    }
-    if meta.len() > ICON_LIMIT as u64 {
-        return Err(format!("{}: icon is too large", path.display()));
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(ICON_LIMIT as u64) as usize);
-    let read = file
-        .by_ref()
-        .take(ICON_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if read > ICON_LIMIT {
-        return Err(format!("{}: icon is too large", path.display()));
-    }
-    Ok(bytes)
-}
-
-fn valid_icon(bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() || bytes.len() > ICON_LIMIT {
-        return Err("icon is missing or too large".into());
-    }
-    crate::images::valid(bytes)
-}
-
-/// Saves image bytes under `icons/<sha256>.img` and returns the relative pointer.
-fn store_icon(data_dir: &Path, bytes: &[u8]) -> Result<String, String> {
-    valid_icon(bytes)?;
-    let name = format!("{:x}.img", sha2::Sha256::digest(bytes));
-    let dir = icons_dir(data_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = dir.join(&name);
-    if !target.exists()
-        && let Err(e) = atomic_write(&target, bytes)
-        && !target.is_file()
-    {
-        return Err(format!("{}: {e}", target.display()));
-    }
-    Ok(format!("icons/{name}"))
-}
-
-/// An installed local icon takes precedence over a repo's icon URL.
-pub fn displayed_icon(icons: &HashMap<String, String>, pkg: &str, index_url: &str) -> String {
-    icons
-        .get(pkg)
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(index_url)
-        .to_string()
-}
-
-fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(ICON_TIMEOUT))
-        .timeout_connect(Some(ICON_CONNECT_TIMEOUT))
-        .build();
-    let mut res = ureq::Agent::new_with_config(config)
-        .get(url)
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
-    res.body_mut()
-        .with_config()
-        .limit(ICON_LIMIT as u64)
-        .read_to_vec()
-        .map_err(|e| format!("{url}: {e}"))
-}
-
-/// Extension icons come from managed storage or a public CDN, not through a source.
-pub fn fetch_icon(url: &str, data_dir: &Path) -> Result<Vec<u8>, String> {
-    if is_url(url) {
-        let bytes = fetch_url_bytes(url)?;
-        valid_icon(&bytes)?;
-        return Ok(bytes);
-    }
-    let path = managed_icon(&icons_dir(data_dir), url).unwrap_or_else(|| PathBuf::from(url));
-    read_icon_file(&path)
 }
 
 /// Accepts index.min.json, repo.json or just the repo folder, since people paste any of them.
@@ -474,10 +346,6 @@ fn parse_index(text: &str, key: &str) -> Result<Vec<Ext>, String> {
     Ok(list)
 }
 
-fn dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("extensions")
-}
-
 /// Downloads the jar unless this version is already here, and removes older versions.
 pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
     let jar = jar_path(data_dir, &ext.pkg, &ext.version)?;
@@ -486,40 +354,12 @@ pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
         write_jar(&jar, &bytes)?;
     }
     save_key(&jar, &ext.key)?;
-    persist_icon(&ext.icon_url, &jar, &ext.pkg, data_dir);
-    finish(&ext.pkg, &jar, data_dir)
-}
-
-/// An icon download is best effort; an update keeps the previous icon if none arrives.
-fn persist_icon(url: &str, jar: &Path, pkg: &str, data_dir: &Path) {
-    let icon_file = jar.with_extension("icon");
-    if icon_file.exists() {
-        return;
-    }
-    let pointer = fetch_and_store_icon(url, data_dir)
-        .ok()
-        .flatten()
-        .or_else(|| carried_icon(pkg, jar, data_dir));
-    if let Some(pointer) = pointer
-        && let Err(e) = atomic_write(&icon_file, pointer.as_bytes())
-    {
-        eprintln!("icon: {}: {e}", icon_file.display());
-    }
-}
-
-fn fetch_and_store_icon(url: &str, data_dir: &Path) -> Result<Option<String>, String> {
-    if !is_url(url) {
-        return Ok(None);
-    }
-    store_icon(data_dir, &fetch_url_bytes(url)?).map(Some)
-}
-
-/// The icon of the version currently installed, so an update keeps it when no new one arrives.
-fn carried_icon(pkg: &str, jar: &Path, data_dir: &Path) -> Option<String> {
-    installed(data_dir)
+    let previous = installed(data_dir)
         .into_iter()
-        .find(|(p, other)| p == pkg && other != jar)
-        .and_then(|(_, jar)| icon_for(&jar, data_dir))
+        .find(|(pkg, other)| pkg == &ext.pkg && other != &jar)
+        .map(|(_, other)| other);
+    icons::persist_icon(&ext.icon_url, &jar, previous.as_deref(), data_dir);
+    finish(&ext.pkg, &jar, data_dir)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -562,16 +402,7 @@ pub fn install_local(
     icon: Option<&Path>,
     data_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let pointer =
-        icon.and_then(
-            |p| match read_icon_file(p).and_then(|bytes| store_icon(data_dir, &bytes)) {
-                Ok(pointer) => Some(pointer),
-                Err(e) => {
-                    eprintln!("icon: {e}");
-                    None
-                }
-            },
-        );
+    let pointer = icons::store_picked_icon(icon, data_dir);
     let jar = jar_path(data_dir, &local.pkg, &local.version)?;
     if jar != local.path {
         write_jar(
@@ -580,19 +411,18 @@ pub fn install_local(
         )?;
     }
     save_key(&jar, &local.key)?;
-    let icon_file = jar.with_extension("icon");
     if let Some(pointer) = &pointer {
-        atomic_write(&icon_file, pointer.as_bytes())?;
+        icons::write_icon_sidecar(&jar, pointer)?;
     }
     let result = finish(&local.pkg, &jar, data_dir)?;
     if pointer.is_none() && icon.is_none() {
-        let _ = std::fs::remove_file(&icon_file);
+        icons::clear_icon_sidecar(&jar);
     }
     Ok(result)
 }
 
 fn jar_path(data_dir: &Path, pkg: &str, version: &str) -> Result<PathBuf, String> {
-    let dir = dir(data_dir);
+    let dir = crate::extensions_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join(format!("{pkg}-{version}.jar")))
 }
@@ -605,7 +435,7 @@ fn write_jar(jar: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn save_key(jar: &Path, key: &str) -> Result<(), String> {
-    atomic_write(&jar.with_extension("key"), key.as_bytes())
+    crate::atomic_write(&jar.with_extension("key"), key.as_bytes())
 }
 
 fn finish(pkg: &str, jar: &Path, data_dir: &Path) -> Result<PathBuf, String> {
@@ -626,111 +456,7 @@ fn remove(jar: &Path, data_dir: &Path) {
         let _ = std::fs::remove_file(jar.with_extension("removed"));
     }
     let _ = std::fs::remove_file(jar.with_extension("key"));
-    let icon_file = jar.with_extension("icon");
-    if let Ok(text) = std::fs::read_to_string(&icon_file) {
-        remove_icon_blob(&icon_file, &text, data_dir);
-    }
-    let _ = std::fs::remove_file(&icon_file);
-}
-
-/// Deletes a managed blob once no `.icon` sidecar points at it.
-fn remove_icon_blob(icon_file: &Path, pointer: &str, data_dir: &Path) {
-    let Some(hash) = managed_hash(pointer.trim()) else {
-        return;
-    };
-    if let Ok(sidecars) = std::fs::read_dir(dir(data_dir)) {
-        for entry in sidecars.flatten() {
-            let path = entry.path();
-            if path == icon_file || path.extension().and_then(|e| e.to_str()) != Some("icon") {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && managed_hash(text.trim()).as_deref() == Some(hash.as_str())
-            {
-                return;
-            }
-        }
-    }
-    let _ = std::fs::remove_file(icons_dir(data_dir).join(format!("{hash}.img")));
-}
-
-/// Reads the icon pointer, keeping only URLs and managed paths whose bytes are present.
-pub fn icon_for(jar: &Path, data_dir: &Path) -> Option<String> {
-    let icon = std::fs::read_to_string(jar.with_extension("icon"))
-        .ok()?
-        .trim()
-        .to_string();
-    if icon.is_empty() {
-        return None;
-    }
-    if is_url(&icon) {
-        return Some(icon);
-    }
-    managed_icon(&icons_dir(data_dir), &icon)
-        .filter(|p| p.is_file())
-        .map(|_| icon)
-}
-
-/// Copies a legacy path icon into managed storage, leaving the original file alone.
-pub fn migrate_icon(jar: &Path, data_dir: &Path) {
-    let file = jar.with_extension("icon");
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return;
-    };
-    let icon = text.trim();
-    if icon.is_empty() || is_url(icon) || managed_icon(&icons_dir(data_dir), icon).is_some() {
-        return;
-    }
-    let path = Path::new(icon);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else if data_dir.join(path).exists() {
-        data_dir.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let Ok(bytes) = read_icon_file(&path) else {
-        return;
-    };
-    let Ok(pointer) = store_icon(data_dir, &bytes) else {
-        return;
-    };
-    let _ = atomic_write(&file, pointer.as_bytes());
-}
-
-/// Deletes managed icon bytes no `.icon` points at, plus interrupted temp files.
-// shortcut: blobs from an interrupted write wait for startup, so sweeps never race with installs.
-pub fn sweep_icons(data_dir: &Path) {
-    let icons = icons_dir(data_dir);
-    let Ok(entries) = std::fs::read_dir(&icons) else {
-        return;
-    };
-    let mut used = std::collections::HashSet::new();
-    if let Ok(sidecars) = std::fs::read_dir(dir(data_dir)) {
-        for entry in sidecars.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("icon") {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&path)
-                && let Some(hash) = managed_hash(text.trim())
-            {
-                used.insert(hash);
-            }
-        }
-    }
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let keep = name
-            .strip_suffix(".img")
-            .is_some_and(|h| used.contains(&h.to_ascii_lowercase()));
-        if !keep {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    icons::remove_icon(jar, data_dir);
 }
 
 /// The key a jar must be signed with: the one its repo had when it was installed.
@@ -775,7 +501,7 @@ pub fn sweep(data_dir: &Path) {
             remove(jar, data_dir);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(dir(data_dir)) {
+    if let Ok(entries) = std::fs::read_dir(crate::extensions_dir(data_dir)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file()
@@ -792,7 +518,7 @@ pub fn sweep(data_dir: &Path) {
 
 /// Every jar on disk, named `<package>-<version>.jar`.
 fn jars(data_dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(dir(data_dir)) else {
+    let Ok(entries) = std::fs::read_dir(crate::extensions_dir(data_dir)) else {
         return vec![];
     };
     let mut list: Vec<_> = entries
@@ -851,6 +577,10 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icons::tests::{hash, png, png_with, temp};
+    use crate::icons::{fetch_icon, icon_for, icons_dir, store_icon, sweep_icons};
+    use crate::images::ICON_LIMIT;
+    use sha2::Digest;
 
     fn repo() -> Repo {
         Repo {
@@ -858,30 +588,6 @@ mod tests {
             name: "R".into(),
             key: "ab".repeat(32),
         }
-    }
-
-    fn temp(name: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "nano-icon-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn png_with(color: [u8; 4]) -> Vec<u8> {
-        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba(color));
-        let mut out = std::io::Cursor::new(vec![]);
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
-    }
-
-    fn png() -> Vec<u8> {
-        png_with([200, 100, 50, 255])
     }
 
     fn local(dir: &Path, pkg: &str, version: &str) -> Local {
@@ -914,10 +620,6 @@ mod tests {
             }
         });
         (format!("http://{addr}/icon.png"), handle)
-    }
-
-    fn hash(bytes: &[u8]) -> String {
-        format!("{:x}.img", sha2::Sha256::digest(bytes))
     }
 
     /// Spelled out with no `..` so a new field stops this compiling until it's saved in `save_index` and read in `load_index`.
@@ -1126,10 +828,9 @@ mod tests {
 
     #[test]
     fn sweeps_jars_that_could_not_be_deleted() {
-        let data = std::env::temp_dir().join(format!("nano-sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(dir(&data)).unwrap();
-        let file = |name: &str| dir(&data).join(name);
+        let data = temp("sweep-jars");
+        std::fs::create_dir_all(crate::extensions_dir(&data)).unwrap();
+        let file = |name: &str| crate::extensions_dir(&data).join(name);
         for name in [
             "gone-1.jar",
             "gone-1.removed",
@@ -1158,7 +859,34 @@ mod tests {
         std::fs::create_dir(file("held-1.jar")).unwrap();
         uninstall("held", &data);
         assert!(file("held-1.removed").exists() && !names().contains(&"held-1.jar".to_string()));
-        std::fs::remove_dir_all(&data).unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn shared_icons_survive_uninstall_until_the_last_reference() {
+        let dir = temp("shared-icon");
+        let source = dir.join("custom.png");
+        std::fs::write(&source, png()).unwrap();
+        let first = install_local(&local(&dir, "first.ext", "1.0"), Some(&source), &dir).unwrap();
+        let second = install_local(&local(&dir, "second.ext", "1.0"), Some(&source), &dir).unwrap();
+        let pointer = icon_for(&first, &dir).unwrap();
+        assert_eq!(icon_for(&second, &dir).as_deref(), Some(pointer.as_str()));
+        uninstall("first.ext", &dir);
+        assert!(
+            dir.join(&pointer).exists(),
+            "uninstall keeps an icon another sidecar still uses"
+        );
+        sweep_icons(&dir);
+        assert!(
+            dir.join(&pointer).exists(),
+            "the startup sweep keeps a shared icon"
+        );
+        uninstall("second.ext", &dir);
+        assert!(
+            !dir.join(&pointer).exists(),
+            "the last uninstall removes the shared icon"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1206,63 +934,6 @@ mod tests {
         let dir = std::env::temp_dir().join("nano-repo-test");
         let (list, errors) = fetch_index(&[repo], &dir);
         assert!(errors.is_empty() && list.len() > 100);
-    }
-
-    #[test]
-    fn legacy_icon_paths_migrate_into_managed_storage() {
-        let dir = temp("migrate-icon");
-        let jar = jar_path(&dir, "my.ext", "1.0").unwrap();
-        std::fs::write(&jar, b"jar").unwrap();
-        let icon_file = jar.with_extension("icon");
-        let outside = dir.join("outside.png");
-        std::fs::write(&outside, png()).unwrap();
-        std::fs::write(&icon_file, outside.to_str().unwrap()).unwrap();
-        migrate_icon(&jar, &dir);
-        let pointer = format!("icons/{}", hash(&png()));
-        assert_eq!(icon_for(&jar, &dir).as_deref(), Some(pointer.as_str()));
-        assert_eq!(std::fs::read(dir.join(&pointer)).unwrap(), png());
-        assert!(outside.exists(), "the original file is left alone");
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            icon_for(&jar, &dir).as_deref(),
-            Some(pointer.as_str()),
-            "migrating twice is safe"
-        );
-        std::fs::write(&icon_file, "https://i.example/icon.png").unwrap();
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            icon_for(&jar, &dir).as_deref(),
-            Some("https://i.example/icon.png")
-        );
-        let missing = dir.join("missing.png");
-        let missing = missing.to_str().unwrap();
-        std::fs::write(&icon_file, missing).unwrap();
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            std::fs::read_to_string(&icon_file).unwrap(),
-            missing,
-            "a missing source keeps its pointer"
-        );
-        assert!(icon_for(&jar, &dir).is_none(), "and falls back gracefully");
-        let bad = dir.join("bad.png");
-        std::fs::write(&bad, b"not an image").unwrap();
-        std::fs::write(&icon_file, bad.to_str().unwrap()).unwrap();
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            std::fs::read_to_string(&icon_file).unwrap(),
-            bad.to_str().unwrap(),
-            "an invalid image keeps its pointer"
-        );
-        assert!(icon_for(&jar, &dir).is_none());
-        std::fs::write(dir.join("relative.png"), png()).unwrap();
-        std::fs::write(&icon_file, "relative.png").unwrap();
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            icon_for(&jar, &dir).as_deref(),
-            Some(pointer.as_str()),
-            "a relative path migrates too"
-        );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1345,7 +1016,7 @@ mod tests {
         let orphan = format!("{:x}.img", sha2::Sha256::digest(b"orphan"));
         std::fs::write(icons_dir(&dir).join(&orphan), b"x").unwrap();
         std::fs::write(icons_dir(&dir).join("dead.tmp0"), b"x").unwrap();
-        std::fs::write(super::dir(&dir).join("dead.tmp0"), b"x").unwrap();
+        std::fs::write(crate::extensions_dir(&dir).join("dead.tmp0"), b"x").unwrap();
         uninstall("my.ext", &dir);
         assert!(
             !jar.with_extension("icon").exists(),
@@ -1387,7 +1058,7 @@ mod tests {
         );
         sweep(&dir);
         assert!(
-            !super::dir(&dir).join("dead.tmp0").exists(),
+            !crate::extensions_dir(&dir).join("dead.tmp0").exists(),
             "an interrupted sidecar temp file is removed"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -1458,7 +1129,7 @@ mod tests {
             "an invalid icon keeps the previous one"
         );
         let big = dir.join("big.png");
-        std::fs::write(&big, vec![0; 5 * 1024 * 1024 + 1]).unwrap();
+        std::fs::write(&big, vec![0; ICON_LIMIT + 1]).unwrap();
         install_local(&picked, Some(&big), &dir).unwrap();
         assert_eq!(icon_for(&jar, &dir).as_deref(), Some(before.as_str()));
         install_local(&picked, Some(&dir.join("missing.png")), &dir).unwrap();
@@ -1503,101 +1174,6 @@ mod tests {
                         .is_some_and(|x| x.starts_with("tmp"))
                 }),
             "no temp file is left behind"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn size_and_kind_are_checked_before_reading() {
-        let dir = temp("read-check");
-        let huge = dir.join("huge.png");
-        std::fs::write(&huge, vec![0; ICON_LIMIT + 1]).unwrap();
-        let err = read_icon_file(&huge).unwrap_err();
-        assert!(
-            err.contains("too large") && err.contains("huge.png"),
-            "{err}"
-        );
-        let jar = jar_path(&dir, "my.ext", "1.0").unwrap();
-        std::fs::write(&jar, b"jar").unwrap();
-        let icon_file = jar.with_extension("icon");
-        std::fs::write(&icon_file, huge.to_str().unwrap()).unwrap();
-        migrate_icon(&jar, &dir);
-        assert_eq!(
-            std::fs::read_to_string(&icon_file).unwrap(),
-            huge.to_str().unwrap(),
-            "a huge legacy path is left alone"
-        );
-        let exact = dir.join("exact.bin");
-        std::fs::write(&exact, vec![0; ICON_LIMIT]).unwrap();
-        assert_eq!(read_icon_file(&exact).unwrap().len(), ICON_LIMIT);
-        std::fs::write(&exact, vec![0; ICON_LIMIT + 1]).unwrap();
-        assert!(read_icon_file(&exact).unwrap_err().contains("too large"));
-        std::fs::create_dir(dir.join("folder")).unwrap();
-        assert!(
-            read_icon_file(&dir.join("folder"))
-                .unwrap_err()
-                .contains("not a file")
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn url_schemes_and_managed_pointers_are_strict() {
-        let dir = temp("pointer-strict");
-        assert!(is_url("HTTP://I.EXAMPLE/icon.png"));
-        assert!(is_url("https://i.example/icon.png"));
-        assert!(!is_url("file:///tmp/icon.png"));
-        assert!(!is_url("data:image/png;base64,AAAA"));
-        let icons = icons_dir(&dir);
-        let hash = "a".repeat(64);
-        assert_eq!(
-            managed_icon(&icons, &format!("icons/{hash}.img")).unwrap(),
-            icons.join(format!("{hash}.img"))
-        );
-        assert_eq!(
-            managed_icon(&icons, &format!("icons/{}.img", "A".repeat(64))).unwrap(),
-            icons.join(format!("{}.img", "a".repeat(64)))
-        );
-        assert!(managed_icon(&icons, "icons/../x.img").is_none());
-        assert!(managed_icon(&icons, &format!("icons/{}.img", "a".repeat(63))).is_none());
-        assert!(managed_icon(&icons, &format!("icons/{}.img", "a".repeat(65))).is_none());
-        assert!(managed_icon(&icons, &format!("icons/{hash}.png")).is_none());
-        let jar = install_local(
-            &local(&dir, "my.url", "1.0"),
-            Some(Path::new("HTTP://I.EXAMPLE/icon.png")),
-            &dir,
-        )
-        .unwrap();
-        assert_eq!(
-            icon_for(&jar, &dir),
-            None,
-            "local installs don't store URLs"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn sweep_icons_keeps_uppercase_pointers() {
-        let dir = temp("uppercase-icon");
-        let pointer = store_icon(&dir, &png()).unwrap();
-        let hash = pointer
-            .strip_prefix("icons/")
-            .unwrap()
-            .strip_suffix(".img")
-            .unwrap()
-            .to_ascii_uppercase();
-        let upper = format!("icons/{hash}.img");
-        let jar = jar_path(&dir, "my.ext", "1.0").unwrap();
-        std::fs::write(jar.with_extension("icon"), upper.as_bytes()).unwrap();
-        sweep_icons(&dir);
-        assert!(
-            dir.join(&pointer).exists(),
-            "an uppercase pointer still holds its blob"
-        );
-        assert_eq!(
-            icon_for(&jar, &dir).as_deref(),
-            Some(upper.as_str()),
-            "uppercase pointers resolve on every system"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

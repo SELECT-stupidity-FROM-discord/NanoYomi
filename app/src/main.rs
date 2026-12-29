@@ -17,6 +17,7 @@ mod glide;
 mod global;
 mod history;
 mod host;
+mod icons;
 mod images;
 mod input;
 mod library;
@@ -729,6 +730,18 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_replaces_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("nano-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("x.icon");
+        super::atomic_write(&target, b"old").unwrap();
+        super::atomic_write(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn errors_read_like_sentences() {
         assert_eq!(
             super::readable("eu.kanade.tachiyomi.network.HttpException: HTTP error 503\n\tat x"),
@@ -777,6 +790,49 @@ pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100000001b3)
     })
+}
+
+pub(crate) fn extensions_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("extensions")
+}
+
+// A process id plus a counter keeps writes in separate processes or threads apart.
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes through a temp file so an interrupted write keeps the old contents.
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!(
+        "tmp{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = std::fs::write(&tmp, bytes).and_then(|_| replace_file(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && path.is_file() =>
+        {
+            std::fs::remove_file(path)?;
+            std::fs::rename(tmp, path)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn demo() -> Option<usize> {

@@ -446,7 +446,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
             cx.background_executor()
                 .spawn(async move {
                     images::decode_bytes(
-                        crate::extensions::fetch_icon(&url, std::path::Path::new(""))?,
+                        crate::icons::fetch_icon(&url, std::path::Path::new(""))?,
                         images::fill(88, 128),
                     )
                     .await
@@ -458,7 +458,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
             cx.background_executor()
                 .spawn(async move {
                     images::decode_bytes(
-                        crate::extensions::fetch_icon(&url, &dir)?,
+                        crate::icons::fetch_icon(&url, &dir)?,
                         images::fill(88, 88),
                     )
                     .await
