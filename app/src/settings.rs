@@ -130,6 +130,8 @@ pub struct Settings {
     sync_host: Entity<TextInput>,
     sync_key: Entity<TextInput>,
     solver: Entity<TextInput>,
+    /// What the last solver test said.
+    solver_note: String,
     new_category: Entity<TextInput>,
     renaming: Option<Renaming>,
     /// The tracker waiting on the browser, and what the last sign-in said.
@@ -217,6 +219,7 @@ impl Settings {
             sync_host,
             sync_key,
             solver,
+            solver_note: String::new(),
             new_category,
             renaming: None,
             signing_in: None,
@@ -639,6 +642,37 @@ impl Settings {
                         }
                         String::new()
                     }
+                    Err(e) => e,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tries the solver address in the field and notes what came back.
+    fn test_solver(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .solver
+            .read(cx)
+            .text
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if url.is_empty() {
+            self.solver_note = "Enter a solver address first.".into();
+            return cx.notify();
+        }
+        self.solver_note = "Testing the solver\u{2026}".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::solver::test(&url) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.solver_note = match result {
+                    Ok(msg) => msg,
                     Err(e) => e,
                 };
                 cx.notify();
@@ -2066,16 +2100,35 @@ impl Render for Settings {
             });
 
         let solver = div()
-            .w_full()
-            .py(u(14.))
             .flex()
-            .items_center()
-            .gap_4()
-            .child(label(
-                "Cloudflare solver",
-                "Optional FlareSolverr or Byparr address, tried first.",
-            ))
-            .child(div().flex_none().w(u(340.)).child(self.solver.clone()));
+            .flex_col()
+            .gap(u(10.))
+            .child(
+                div()
+                    .w_full()
+                    .py(u(14.))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(label(
+                        "Cloudflare solver",
+                        "Optional FlareSolverr or Byparr address, tried first.",
+                    ))
+                    .child(div().flex_none().w(u(340.)).child(self.solver.clone()))
+                    .child(
+                        small_button("solver-test", "Test", false).on_click(cx.listener(
+                            |this, _, _, cx| this.test_solver(cx),
+                        )),
+                    ),
+            )
+            .when(!self.solver_note.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(u(13.))
+                        .text_color(rgb(ACCENT_TEXT))
+                        .child(self.solver_note.clone()),
+                )
+            });
 
         let one = |row: gpui::Div| card(vec![row.into_any_element()]);
         let many = |rows: Vec<gpui::Div>| {
