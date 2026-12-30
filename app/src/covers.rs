@@ -833,18 +833,33 @@ impl Covers {
         field: fn(&mut V) -> &mut Covers,
         cx: &mut Context<V>,
     ) -> Option<Arc<RenderImage>> {
+        self.get_lazy(cache, || how, url, field, cx)
+    }
+
+    /// Like `get`, but only builds `how` when a fetch is needed.
+    pub(crate) fn get_lazy<V: 'static>(
+        &mut self,
+        cache: &Entity<ImageCache>,
+        how: impl FnOnce() -> Option<Fetch>,
+        url: Option<&str>,
+        field: fn(&mut V) -> &mut Covers,
+        cx: &mut Context<V>,
+    ) -> Option<Arc<RenderImage>> {
         let url = url?;
         if let Some(picture) = cache.update(cx, |c, _| c.get(url)) {
             return picture.first().cloned();
         }
-        let offline = how.is_none();
-        if self.failed.contains(url)
-            || (offline && self.missing.contains(url))
-            || !self.requested.insert(url.to_string())
-        {
+        if self.failed.contains(url) || self.requested.contains(url) {
             return None;
         }
-        let (url, cache) = (url.to_string(), cache.clone());
+        let how = how();
+        let offline = how.is_none();
+        if offline && self.missing.contains(url) {
+            return None;
+        }
+        let key = url.to_string();
+        self.requested.insert(key.clone());
+        let (url, cache) = (key, cache.clone());
         cx.spawn(async move |this, cx| {
             let result = match how {
                 Some(how) => fetch(how, cx, &url).await,

@@ -806,33 +806,11 @@ pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), S
         std::process::id(),
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let result = std::fs::write(&tmp, bytes).and_then(|_| replace_file(&tmp, path));
+    let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result.map_err(|e| e.to_string())
-}
-
-#[cfg(not(windows))]
-fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, path)
-}
-
-#[cfg(windows)]
-fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && path.is_file() =>
-        {
-            std::fs::remove_file(path)?;
-            std::fs::rename(tmp, path)
-        }
-        Err(e) => Err(e),
-    }
 }
 
 pub fn demo() -> Option<usize> {

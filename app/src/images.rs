@@ -304,6 +304,7 @@ pub fn fill_icon(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImag
     move |img| fill(w, h)(trim_transparent(img))
 }
 
+/// Extension icons like Keiyoushi's have transparent padding, so trim it before filling the icon box.
 fn trim_transparent(img: DynamicImage) -> DynamicImage {
     if !img.color().has_alpha() {
         return img;

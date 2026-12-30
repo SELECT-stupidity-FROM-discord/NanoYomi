@@ -1089,12 +1089,14 @@ fn local_avatar(
     key: &str,
     cx: &mut Context<Catalog>,
 ) -> AnyElement {
-    let image = icons.get(
+    let image = icons.get_lazy(
         cache,
-        Some(Fetch::LocalIcon {
-            jar: local.path.clone(),
-            picked: picked.map(Path::to_path_buf),
-        }),
+        || {
+            Some(Fetch::LocalIcon {
+                jar: local.path.clone(),
+                picked: picked.map(Path::to_path_buf),
+            })
+        },
         Some(key),
         |c: &mut Catalog| &mut c.icons,
         cx,

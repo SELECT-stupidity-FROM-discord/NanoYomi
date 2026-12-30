@@ -123,32 +123,38 @@ fn jar_icon(jar: &Path) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         if entry
             .by_ref()
-            .take(HEADER_PEEK as u64)
+            .take(HEADER_PEEK as u64 + 1)
             .read_to_end(&mut bytes)
             .is_err()
         {
             continue;
         }
-        let size = crate::images::size(&bytes).or_else(|| {
-            if bytes.len() == HEADER_PEEK
-                && entry
-                    .by_ref()
-                    .take((ICON_LIMIT - HEADER_PEEK) as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .is_err()
+        let mut size = crate::images::size(&bytes);
+        if size.is_none() && bytes.len() > HEADER_PEEK {
+            let remaining = (ICON_LIMIT + 1 - bytes.len()) as u64;
+            if entry
+                .by_ref()
+                .take(remaining)
+                .read_to_end(&mut bytes)
+                .is_ok()
             {
-                return None;
+                size = (bytes.len() <= ICON_LIMIT)
+                    .then(|| crate::images::size(&bytes))
+                    .flatten();
             }
-            (bytes.len() <= ICON_LIMIT)
-                .then(|| crate::images::size(&bytes))
-                .flatten()
-        });
+        }
         let area = size.map_or(0, |(width, height)| u64::from(width) * u64::from(height));
-        ranked.push((area, name, i));
+        // Keep complete small icons so the winner is not decompressed twice.
+        let complete = (bytes.len() <= HEADER_PEEK).then_some(bytes);
+        ranked.push((area, name, i, complete));
     }
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().find_map(|(_, _, i)| {
-        read_entry(&mut zip, i, ICON_LIMIT).filter(|bytes| crate::images::valid(bytes).is_ok())
+    ranked.into_iter().find_map(|(_, _, i, complete)| {
+        let bytes = match complete {
+            Some(bytes) => bytes,
+            None => read_entry(&mut zip, i, ICON_LIMIT)?,
+        };
+        crate::images::valid(&bytes).is_ok().then_some(bytes)
     })
 }
 
@@ -260,6 +266,14 @@ pub fn remove_icon(jar: &Path, data_dir: &Path) {
     let _ = std::fs::remove_file(&icon_file);
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 fn referenced_hashes(data_dir: &Path) -> Vec<(PathBuf, String)> {
     let mut found = vec![];
     if let Ok(sidecars) = std::fs::read_dir(crate::extensions_dir(data_dir)) {
@@ -285,7 +299,7 @@ fn remove_icon_blob(icon_file: &Path, pointer: &str, data_dir: &Path) {
     };
     if referenced_hashes(data_dir)
         .into_iter()
-        .any(|(path, other)| path != icon_file && other == hash)
+        .any(|(path, other)| other == hash && !same_file(&path, icon_file))
     {
         return;
     }
@@ -307,7 +321,7 @@ pub fn icon_for(jar: &Path, data_dir: &Path) -> Option<String> {
 }
 
 /// Deletes Managed icons no Icon sidecar points at, plus interrupted temp files.
-// shortcut: files from an interrupted write wait for startup, so sweeps never race with installs.
+// Files from an interrupted write wait for startup, so sweeps never race with installs.
 pub fn sweep_icons(data_dir: &Path) {
     let _guard = lock_icons();
     let icons = icons_dir(data_dir);
@@ -806,6 +820,27 @@ pub(crate) mod tests {
             icon_for(&jar, &dir),
             None,
             "local installs don't store URLs"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remove_icon_blob_matches_equivalent_sidecar_paths() {
+        let dir = temp("sidecar-alias");
+        let pointer = store_icon(&dir, &png()).unwrap();
+        let ext_dir = dir.join("extensions");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let sidecar = ext_dir.join("my.ext-1.0.icon");
+        std::fs::write(&sidecar, pointer.as_bytes()).unwrap();
+        let alias = ext_dir
+            .join("..")
+            .join("extensions")
+            .join("my.ext-1.0.icon");
+        assert_ne!(sidecar, alias);
+        remove_icon_blob(&alias, &pointer, &dir);
+        assert!(
+            !dir.join(&pointer).exists(),
+            "an equivalent sidecar path still counts as the same reference"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
