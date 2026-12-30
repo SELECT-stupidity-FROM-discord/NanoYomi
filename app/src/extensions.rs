@@ -354,12 +354,8 @@ pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
         write_jar(&jar, &bytes)?;
     }
     save_key(&jar, &ext.key)?;
-    let previous: Vec<PathBuf> = installed(data_dir)
-        .into_iter()
-        .filter(|(pkg, other)| pkg == &ext.pkg && other != &jar)
-        .map(|(_, other)| other)
-        .collect();
-    let remove_old = icons::persist_icon(&jar, &previous, data_dir);
+    let previous = previous_versions(&ext.pkg, &jar, data_dir);
+    let remove_old = icons::persist_icon(&jar, &previous, None, data_dir);
     finish(&ext.pkg, &jar, data_dir, remove_old)
 }
 
@@ -397,13 +393,12 @@ pub fn local_from(path: PathBuf, info: &Value) -> Result<Local, String> {
     })
 }
 
-/// The icon is optional; a bad file leaves any existing icon alone.
+/// The picked icon is optional; a bad file falls back to the JAR or previous icon.
 pub fn install_local(
     local: &Local,
-    icon: Option<&Path>,
+    picked: Option<&Path>,
     data_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let pointer = icons::store_picked_icon(icon, data_dir);
     let jar = jar_path(data_dir, &local.pkg, &local.version)?;
     if jar != local.path {
         write_jar(
@@ -412,14 +407,17 @@ pub fn install_local(
         )?;
     }
     save_key(&jar, &local.key)?;
-    if let Some(pointer) = &pointer {
-        icons::write_icon_sidecar(&jar, pointer)?;
-    }
-    let result = finish(&local.pkg, &jar, data_dir, true)?;
-    if pointer.is_none() && icon.is_none() {
-        icons::clear_icon_sidecar(&jar);
-    }
-    Ok(result)
+    let previous = previous_versions(&local.pkg, &jar, data_dir);
+    let remove_old = icons::persist_icon(&jar, &previous, picked, data_dir);
+    finish(&local.pkg, &jar, data_dir, remove_old)
+}
+
+fn previous_versions(pkg: &str, jar: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    installed(data_dir)
+        .into_iter()
+        .filter(|(other_pkg, other)| other_pkg == pkg && other != jar)
+        .map(|(_, other)| other)
+        .collect()
 }
 
 fn jar_path(data_dir: &Path, pkg: &str, version: &str) -> Result<PathBuf, String> {
@@ -646,6 +644,16 @@ mod tests {
         let jar = jar_path(dir, pkg, version).unwrap();
         std::fs::write(&jar, jar_with(entries)).unwrap();
         jar
+    }
+
+    fn local_jar(dir: &Path, pkg: &str, version: &str, entries: &[(&str, &[u8])]) -> Local {
+        let path = dir.join(format!("src-{pkg}-{version}.jar"));
+        std::fs::write(&path, jar_with(entries)).unwrap();
+        local_from(
+            path,
+            &serde_json::json!({ "pkg": pkg, "version": version, "name": "Mine", "key": "ab".repeat(32) }),
+        )
+        .unwrap()
     }
 
     /// Spelled out with no `..` so a new field stops this compiling until it's saved in `save_index` and read in `load_index`.
@@ -1315,13 +1323,107 @@ mod tests {
         assert_eq!(icon_for(&jar, &dir).as_deref(), Some(before.as_str()));
         install_local(&picked, None, &dir).unwrap();
         assert_eq!(
-            icon_for(&jar, &dir),
-            None,
-            "choosing no icon removes the sidecar"
+            icon_for(&jar, &dir).as_deref(),
+            Some(before.as_str()),
+            "no picked or JAR icon keeps the previous icon"
         );
-        assert!(dir.join(&before).exists(), "the stored blob is untouched");
+        assert!(dir.join(&before).exists(), "the Managed icon is untouched");
         assert!(store_icon(&dir, b"").is_err());
         assert!(store_icon(&dir, b"not an image").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_icons_fall_back_from_picked_to_jar_to_previous() {
+        let dir = temp("local-fallback");
+        let picked = dir.join("picked.png");
+        let picked_bytes = png_with([1, 1, 1, 255]);
+        std::fs::write(&picked, &picked_bytes).unwrap();
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not an image").unwrap();
+        let big = dir.join("big.png");
+        std::fs::write(&big, vec![0; ICON_LIMIT + 1]).unwrap();
+
+        let jar1_bytes = png_with([2, 2, 2, 255]);
+        let v1 = install_local(
+            &local_jar(&dir, "a.ext", "1.0", &[("res/icon.png", &jar1_bytes)]),
+            Some(&picked),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            icon_for(&v1, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&picked_bytes)).as_str()),
+            "a valid picked icon beats the JAR icon"
+        );
+
+        let jar2_bytes = png_with([3, 3, 3, 255]);
+        let v2 = install_local(
+            &local_jar(&dir, "a.ext", "2.0", &[("res/icon.png", &jar2_bytes)]),
+            None,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            icon_for(&v2, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&jar2_bytes)).as_str()),
+            "the JAR icon beats the previous Managed icon"
+        );
+
+        let jar3_bytes = png_with([4, 4, 4, 255]);
+        let v3 = install_local(
+            &local_jar(&dir, "a.ext", "3.0", &[("res/icon.png", &jar3_bytes)]),
+            Some(&bad),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            icon_for(&v3, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&jar3_bytes)).as_str()),
+            "an invalid picked icon falls back to the JAR icon"
+        );
+
+        let v4 = install_local(&local_jar(&dir, "a.ext", "4.0", &[]), Some(&big), &dir).unwrap();
+        assert_eq!(
+            icon_for(&v4, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&jar3_bytes)).as_str()),
+            "an oversized picked icon falls back to the previous Managed icon"
+        );
+
+        let b1 = install_local(&local_jar(&dir, "b.ext", "1.0", &[]), None, &dir).unwrap();
+        assert_eq!(
+            icon_for(&b1, &dir),
+            None,
+            "with no picked, JAR, or previous icon the placeholder stays"
+        );
+        assert!(!b1.with_extension("icon").exists());
+        assert!(!v3.exists(), "the replaced version is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mixed_local_batch_keeps_each_jars_pick() {
+        let dir = temp("local-batch");
+        let icon_a = dir.join("a.png");
+        let bytes_a = png_with([10, 0, 0, 255]);
+        std::fs::write(&icon_a, &bytes_a).unwrap();
+        let icon_b = dir.join("b.png");
+        let bytes_b = png_with([0, 10, 0, 255]);
+        std::fs::write(&icon_b, &bytes_b).unwrap();
+        let old_b = install_local(&local_jar(&dir, "b.ext", "1.0", &[]), None, &dir).unwrap();
+        let a = install_local(&local_jar(&dir, "a.ext", "1.0", &[]), Some(&icon_a), &dir).unwrap();
+        let b = install_local(&local_jar(&dir, "b.ext", "2.0", &[]), Some(&icon_b), &dir).unwrap();
+        assert_eq!(
+            icon_for(&a, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&bytes_a)).as_str()),
+            "the new extension keeps its own picked icon"
+        );
+        assert_eq!(
+            icon_for(&b, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&bytes_b)).as_str()),
+            "the updated extension keeps its own picked icon"
+        );
+        assert!(!old_b.exists(), "the replaced version is gone");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1336,7 +1438,10 @@ mod tests {
         std::fs::write(&new_source, png_with([10, 20, 30, 255])).unwrap();
         std::fs::remove_file(jar.with_extension("icon")).unwrap();
         std::fs::create_dir(jar.with_extension("icon")).unwrap();
-        assert!(install_local(&picked, Some(&new_source), &dir).is_err());
+        assert!(
+            install_local(&picked, Some(&new_source), &dir).is_ok(),
+            "a sidecar that cannot be written does not abort the install"
+        );
         assert!(
             jar.with_extension("icon").is_dir(),
             "the existing sidecar was not destroyed"

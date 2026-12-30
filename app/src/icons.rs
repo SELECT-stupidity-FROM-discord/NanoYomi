@@ -4,6 +4,7 @@ use sha2::Digest;
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::images::ICON_LIMIT;
@@ -202,10 +203,40 @@ fn is_jar_icon_name(name: &str) -> bool {
     !stem.is_empty() && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "jxl")
 }
 
-/// Stores the JAR icon or keeps the previous one; false if its Icon sidecar can't be written.
-pub fn persist_icon(jar: &Path, previous: &[PathBuf], data_dir: &Path) -> bool {
-    let pointer = jar_icon(jar)
-        .and_then(|bytes| store_icon(data_dir, &bytes).ok())
+/// Serializes sidecar and blob changes so cleanup can't drop an icon another install is linking.
+static ICON_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_icons() -> std::sync::MutexGuard<'static, ()> {
+    ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_valid_picked_icon(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = read_icon_file(path)?;
+    crate::images::valid(&bytes)?;
+    Ok(bytes)
+}
+
+/// Reads the picked icon or JAR icon for the drawer in memory.
+pub(crate) fn local_icon_bytes(jar: &Path, picked: Option<&Path>) -> Option<Vec<u8>> {
+    if let Some(path) = picked {
+        match read_valid_picked_icon(path) {
+            Ok(bytes) => return Some(bytes),
+            Err(e) => eprintln!("icon: {e}"),
+        }
+    }
+    jar_icon(jar)
+}
+
+/// Uses the picked, JAR, or previous Managed icon; false keeps old versions when the sidecar can't be written.
+pub fn persist_icon(
+    jar: &Path,
+    previous: &[PathBuf],
+    picked: Option<&Path>,
+    data_dir: &Path,
+) -> bool {
+    let _guard = lock_icons();
+    let pointer = store_picked_icon(picked, data_dir)
+        .or_else(|| jar_icon(jar).and_then(|bytes| store_icon(data_dir, &bytes).ok()))
         .or_else(|| previous.iter().find_map(|old| icon_for(old, data_dir)));
     let Some(pointer) = pointer else {
         return true;
@@ -227,31 +258,22 @@ pub fn persist_icon(jar: &Path, previous: &[PathBuf], data_dir: &Path) -> bool {
     }
 }
 
-/// A bad picked icon leaves the current one alone.
-pub fn store_picked_icon(icon: Option<&Path>, data_dir: &Path) -> Option<String> {
-    icon.and_then(
-        |p| match read_icon_file(p).and_then(|bytes| store_icon(data_dir, &bytes)) {
+/// A bad picked icon logs an error so callers fall back to the next source.
+fn store_picked_icon(icon: Option<&Path>, data_dir: &Path) -> Option<String> {
+    icon.and_then(|p| {
+        match read_valid_picked_icon(p).and_then(|bytes| store_icon(data_dir, &bytes)) {
             Ok(pointer) => Some(pointer),
             Err(e) => {
                 eprintln!("icon: {e}");
                 None
             }
-        },
-    )
-}
-
-/// Writes through a temp file so an interrupted replace keeps the old pointer.
-pub fn write_icon_sidecar(jar: &Path, pointer: &str) -> Result<(), String> {
-    crate::atomic_write(&jar.with_extension("icon"), pointer.as_bytes())
-}
-
-/// Clears the Icon sidecar; a missing one is fine.
-pub fn clear_icon_sidecar(jar: &Path) {
-    let _ = std::fs::remove_file(jar.with_extension("icon"));
+        }
+    })
 }
 
 /// Removes the Icon sidecar without dropping a Managed icon another jar still uses.
 pub fn remove_icon(jar: &Path, data_dir: &Path) {
+    let _guard = lock_icons();
     let icon_file = jar.with_extension("icon");
     if let Ok(text) = std::fs::read_to_string(&icon_file) {
         remove_icon_blob(&icon_file, &text, data_dir);
@@ -308,6 +330,7 @@ pub fn icon_for(jar: &Path, data_dir: &Path) -> Option<String> {
 /// Deletes Managed icons no Icon sidecar points at, plus interrupted temp files.
 // shortcut: files from an interrupted write wait for startup, so sweeps never race with installs.
 pub fn sweep_icons(data_dir: &Path) {
+    let _guard = lock_icons();
     let icons = icons_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(&icons) else {
         return;

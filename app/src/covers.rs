@@ -429,6 +429,11 @@ pub enum Fetch {
     /// A series folder and its earliest chapter, for when the normal cover won't load
     Local(PathBuf, Option<String>),
     Icon(PathBuf),
+    /// The local drawer's picked icon, falling back to the selected JAR's icon.
+    LocalIcon {
+        jar: PathBuf,
+        picked: Option<PathBuf>,
+    },
     /// A tracker's search result, fetched without an extension
     Thumb,
 }
@@ -459,9 +464,21 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
                 .spawn(async move {
                     images::decode_bytes(
                         crate::icons::fetch_icon(&url, &dir)?,
-                        images::fill(88, 88),
+                        images::fill_icon(88, 88),
                     )
                     .await
+                })
+                .await
+        }
+        Fetch::LocalIcon { jar, picked } => {
+            cx.background_executor()
+                .spawn(async move {
+                    let Some(bytes) = crate::icons::local_icon_bytes(&jar, picked.as_deref())
+                    else {
+                        let empty: Picture = Arc::new(Vec::new());
+                        return Ok(empty);
+                    };
+                    images::decode_bytes(bytes, images::fill_icon(88, 88)).await
                 })
                 .await
         }

@@ -299,6 +299,32 @@ pub fn fill(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
     }
 }
 
+/// Crops transparent launcher padding before filling the icon box.
+pub fn fill_icon(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
+    move |img| fill(w, h)(trim_transparent(img))
+}
+
+fn trim_transparent(img: DynamicImage) -> DynamicImage {
+    if !img.color().has_alpha() {
+        return img;
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (x, y, p) in rgba.enumerate_pixels() {
+        if p[3] > 8 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x0 >= x1 || y0 >= y1 || (x0 == 0 && y0 == 0 && x1 == w && y1 == h) {
+        return DynamicImage::ImageRgba8(rgba);
+    }
+    DynamicImage::ImageRgba8(image::imageops::crop_imm(&rgba, x0, y0, x1 - x0, y1 - y0).to_image())
+}
+
 pub fn fit(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
     move |img| {
         vec![if img.width() > w || img.height() > h {

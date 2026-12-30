@@ -17,7 +17,7 @@ use gpui::{
     prelude::FluentBuilder,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const PAD: f32 = 40.;
@@ -49,7 +49,9 @@ pub struct Catalog {
     tabs: Segmented,
     repo_error: Option<String>,
     local: Vec<extensions::Local>,
-    local_icon: Option<PathBuf>,
+    local_picks: HashMap<String, LocalPick>,
+    local_seq: u64,
+    local_view: u64,
     icons: Covers,
     list: ListState,
     /// The list caches row heights, so re-measure after a zoom change.
@@ -132,7 +134,9 @@ impl Catalog {
             tabs: Segmented::new(&["Extensions", "Repos"], 0),
             repo_error: None,
             local: vec![],
-            local_icon: None,
+            local_picks: HashMap::new(),
+            local_seq: 0,
+            local_view: 0,
             icons: Covers::default(),
             zoom_seen: 0.,
             tall: gpui::px(0.),
@@ -233,7 +237,8 @@ impl Catalog {
                     (!errors.is_empty()).then(|| format!("Couldn't read {}", errors.join(" · ")));
                 if !picked.is_empty() {
                     this.local = picked;
-                    this.local_icon = None;
+                    this.local_picks.clear();
+                    this.local_view += 1;
                 }
                 cx.notify();
             });
@@ -241,7 +246,13 @@ impl Catalog {
         .detach();
     }
 
-    fn pick_icon(&mut self, cx: &mut Context<Self>) {
+    fn pick_icon(&mut self, pkg: String, cx: &mut Context<Self>) {
+        self.local_seq += 1;
+        let token = self.local_seq;
+        self.local_picks
+            .entry(pkg.clone())
+            .and_modify(|p| p.token = token)
+            .or_insert(LocalPick { icon: None, token });
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -254,7 +265,7 @@ impl Catalog {
             };
             if let Some(path) = paths.into_iter().next().filter(|p| p.is_file()) {
                 let _ = this.update(cx, |this, cx| {
-                    this.local_icon = Some(path);
+                    note_picked_icon(&mut this.local_picks, &this.local, &pkg, path, token);
                     cx.notify();
                 });
             }
@@ -262,14 +273,30 @@ impl Catalog {
         .detach();
     }
 
+    fn clear_local(&mut self) {
+        self.local.clear();
+        self.local_picks.clear();
+    }
+
+    fn clear_picked_icon(&mut self, pkg: &str, cx: &mut Context<Self>) {
+        self.local_seq += 1;
+        let token = self.local_seq;
+        let pick = self
+            .local_picks
+            .entry(pkg.to_string())
+            .or_insert(LocalPick { icon: None, token });
+        pick.icon = None;
+        pick.token = token;
+        cx.notify();
+    }
+
     fn install_local(&mut self, cx: &mut Context<Self>) {
         let jars = std::mem::take(&mut self.local);
-        let icon = self.local_icon.take();
-        // One icon can't fit several extensions
-        let icon = if jars.len() == 1 { icon } else { None };
+        let picks = std::mem::take(&mut self.local_picks);
         for local in jars {
+            let icon = picks.get(&local.pkg).and_then(|p| p.icon.clone());
             self.registry
-                .update(cx, |r, cx| r.install_local(local, icon.clone(), cx));
+                .update(cx, |r, cx| r.install_local(local, icon, cx));
         }
         cx.notify();
     }
@@ -279,44 +306,41 @@ impl Catalog {
         if self.local.is_empty() {
             return None;
         }
-        let one = self.local.len() == 1;
-        let rows: Vec<AnyElement> = self
-            .local
-            .iter()
-            .map(|l| {
-                let mono = |t: String| {
-                    div()
-                        .font_family(crate::fonts::mono())
-                        .text_size(u(12.))
-                        .text_color(rgb(FAINT))
-                        .child(t)
-                };
+        let updates = {
+            let installed = &self.registry.read(cx).installed;
+            self.local
+                .iter()
+                .filter(|l| installed.contains(&l.pkg))
+                .count()
+        };
+        let (title, action) = local_labels(self.local.len(), updates);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.local.len());
+        for local in &self.local {
+            let pkg = local.pkg.clone();
+            let clear_pkg = pkg.clone();
+            let pick = self.local_picks.get(&local.pkg);
+            let picked = pick.and_then(|p| p.icon.as_deref());
+            let has_picked = picked.is_some();
+            let key = match pick.filter(|p| p.icon.is_some()) {
+                Some(p) => format!("local-icon:{}:{}:{}", self.local_view, local.pkg, p.token),
+                None => format!("local-icon:{}:{}", self.local_view, local.pkg),
+            };
+            let avatar = local_avatar(&mut self.icons, &self.cache, local, picked, &key, cx);
+            let mono = |t: String| {
+                div()
+                    .font_family(crate::fonts::mono())
+                    .text_size(u(12.))
+                    .text_color(rgb(FAINT))
+                    .child(t)
+            };
+            rows.push(
                 div()
                     .py(u(14.))
                     .flex()
                     .gap_4()
                     .border_b_1()
                     .border_color(rgb(RULE))
-                    .child(
-                        div()
-                            .size(u(44.))
-                            .flex_none()
-                            .rounded(u(11.))
-                            .bg(rgb(BG))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(MUTED))
-                            .child(
-                                l.name
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('?')
-                                    .to_uppercase()
-                                    .to_string(),
-                            ),
-                    )
+                    .child(avatar)
                     .child(
                         div()
                             .flex_1()
@@ -327,16 +351,52 @@ impl Catalog {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(l.name.clone()),
+                                    .child(local.name.clone()),
                             )
-                            .child(mono(format!("{} · v{}", l.pkg, l.version)))
+                            .child(mono(format!("{} · v{}", local.pkg, local.version)))
                             .child(mono("signed by".into()))
-                            .child(mono(l.key[..32].to_string()))
-                            .child(mono(l.key[32..].to_string())),
+                            .child(mono(local.key[..32].to_string()))
+                            .child(mono(local.key[32..].to_string()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .pt(u(6.))
+                                    .child(
+                                        small_button(
+                                            format!("pick-icon-{pkg}"),
+                                            if has_picked {
+                                                "Change icon"
+                                            } else {
+                                                "Choose icon"
+                                            },
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pick_icon(pkg.clone(), cx)
+                                            }),
+                                        ),
+                                    )
+                                    .when(has_picked, |d| {
+                                        d.child(
+                                            small_button(
+                                                format!("clear-icon-{clear_pkg}"),
+                                                "Clear",
+                                                false,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.clear_picked_icon(&clear_pkg, cx);
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            ),
                     )
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
         Some(
             div()
                 .id("local-drawer")
@@ -358,24 +418,36 @@ impl Catalog {
                         .pb(u(12.))
                         .flex()
                         .items_center()
-                        .child(div().flex_1().min_w_0().truncate().text_size(u(17.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(TEXT)).child(if one { "Install from file".to_string() } else { format!("Install {} extensions", self.local.len()) }))
-                        .child(small_button("local-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.local.clear();
-                            cx.notify();
-                        }))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(u(17.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(title),
+                        )
+                        .child(
+                            small_button("local-close", "Close", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.clear_local();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 )
-                .child(div().id("local-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.local_scroll).px(u(24.)).pb(u(24.)).children(rows).when(one, |d| {
-                    d.child(
-                        div()
-                            .py(u(14.))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(small_button("pick-icon", if self.local_icon.is_some() { "Change icon" } else { "Choose icon" }, false).on_click(cx.listener(|this, _, _, cx| this.pick_icon(cx))))
-                            .when_some(self.local_icon.as_ref(), |d, p| d.child(div().flex_1().min_w_0().truncate().text_size(u(12.)).text_color(rgb(FAINT)).child(p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))))
-                            .when_some(self.local_icon.as_ref(), |d, _| d.child(small_button("clear-icon", "Clear", false).on_click(cx.listener(|this, _, _, cx| { this.local_icon = None; cx.notify(); })))),
-                    )
-                }))
+                .child(
+                    div()
+                        .id("local-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.local_scroll)
+                        .px(u(24.))
+                        .pb(u(24.))
+                        .children(rows),
+                )
                 .child(crate::scrollbar(self.local_scroll.clone()))
                 .child(
                     div()
@@ -384,7 +456,7 @@ impl Catalog {
                         .flex()
                         .flex_col()
                         .gap(u(12.))
-                        .child(div().text_size(u(13.)).text_color(rgb(crate::theme::BAD)).child(if one {
+                        .child(div().text_size(u(13.)).text_color(rgb(crate::theme::BAD)).child(if self.local.len() == 1 {
                             "This jar didn't come from a repo you added. Only install it if you built it or trust whoever did, since it runs with full access to your computer."
                         } else {
                             "These jars didn't come from a repo you added. Only install them if you built them or trust whoever did, since they run with full access to your computer."
@@ -393,9 +465,9 @@ impl Catalog {
                             div()
                                 .flex()
                                 .gap_3()
-                                .child(small_button("local-install", "Install at your own risk", true).on_click(cx.listener(|this, _, _, cx| this.install_local(cx))))
+                                .child(small_button("local-install", action, true).on_click(cx.listener(|this, _, _, cx| this.install_local(cx))))
                                 .child(small_button("local-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                                    this.local.clear();
+                                    this.clear_local();
                                     cx.notify();
                                 }))),
                         ),
@@ -991,6 +1063,84 @@ fn row_key(e: &Ext) -> String {
     format!("{}-{}", e.pkg, e.site.as_deref().unwrap_or(""))
 }
 
+/// The drawer names the operation the selected jars will actually do.
+fn local_labels(count: usize, updates: usize) -> (String, String) {
+    let both = |s: &str| (s.to_string(), s.to_string());
+    match (count, updates) {
+        (1, 0) => ("Install extension".into(), "Install".into()),
+        (1, _) => ("Update extension".into(), "Update".into()),
+        (_, 0) => both("Install extensions"),
+        (_, n) if n == count => both("Update extensions"),
+        _ => both("Install / update extensions"),
+    }
+}
+
+/// One row's picked icon and the token of its latest picker request.
+struct LocalPick {
+    icon: Option<PathBuf>,
+    token: u64,
+}
+
+fn local_avatar(
+    icons: &mut Covers,
+    cache: &Entity<ImageCache>,
+    local: &extensions::Local,
+    picked: Option<&Path>,
+    key: &str,
+    cx: &mut Context<Catalog>,
+) -> AnyElement {
+    let image = icons.get(
+        cache,
+        Some(Fetch::LocalIcon {
+            jar: local.path.clone(),
+            picked: picked.map(Path::to_path_buf),
+        }),
+        Some(key),
+        |c: &mut Catalog| &mut c.icons,
+        cx,
+    );
+    div()
+        .size(u(44.))
+        .flex_none()
+        .rounded(u(11.))
+        .overflow_hidden()
+        .bg(rgb(BG))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(MUTED))
+        .map(|d| match image {
+            Some(image) => d.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+            None => d.child(
+                local
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string(),
+            ),
+        })
+        .into_any_element()
+}
+
+/// A picker result is stale when its package left the selection or a newer pick superseded it.
+fn note_picked_icon(
+    picks: &mut HashMap<String, LocalPick>,
+    local: &[extensions::Local],
+    pkg: &str,
+    path: PathBuf,
+    token: u64,
+) {
+    if local.iter().any(|l| l.pkg == pkg)
+        && let Some(pick) = picks.get_mut(pkg)
+        && pick.token == token
+    {
+        pick.icon = Some(path);
+    }
+}
+
 impl Render for Catalog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.zoom_seen != crate::zoom() {
@@ -1282,5 +1432,53 @@ impl Render for Catalog {
             .child(body)
             .children(self.settings.as_ref().map(|(v, _)| v.clone()))
             .children(self.local_drawer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_picker_results_are_ignored() {
+        let local = |pkg: &str| extensions::Local {
+            path: PathBuf::new(),
+            pkg: pkg.into(),
+            name: "Mine".into(),
+            version: "1.0".into(),
+            key: String::new(),
+        };
+        let selected = vec![local("a.ext"), local("b.ext")];
+        let mut picks = HashMap::new();
+        let start = |picks: &mut HashMap<String, LocalPick>, pkg: &str, token: u64| {
+            picks.insert(pkg.into(), LocalPick { icon: None, token });
+        };
+        start(&mut picks, "a.ext", 1);
+        start(&mut picks, "b.ext", 1);
+        start(&mut picks, "gone.ext", 1);
+        note_picked_icon(&mut picks, &selected, "a.ext", "a.png".into(), 1);
+        note_picked_icon(&mut picks, &selected, "gone.ext", "gone.png".into(), 1);
+        assert_eq!(
+            picks.get("a.ext").and_then(|p| p.icon.clone()),
+            Some(PathBuf::from("a.png"))
+        );
+        assert_eq!(
+            picks.get("gone.ext").and_then(|p| p.icon.clone()),
+            None,
+            "only a jar still in the selection keeps its pick"
+        );
+        start(&mut picks, "b.ext", 2);
+        note_picked_icon(&mut picks, &selected, "b.ext", "old.png".into(), 1);
+        assert_eq!(
+            picks.get("b.ext").and_then(|p| p.icon.clone()),
+            None,
+            "an older picker result is ignored"
+        );
+        note_picked_icon(&mut picks, &selected, "b.ext", "b.png".into(), 2);
+        assert_eq!(
+            picks.get("b.ext").and_then(|p| p.icon.clone()),
+            Some(PathBuf::from("b.png")),
+            "the latest picker result is kept"
+        );
     }
 }
