@@ -354,12 +354,13 @@ pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
         write_jar(&jar, &bytes)?;
     }
     save_key(&jar, &ext.key)?;
-    let previous = installed(data_dir)
+    let previous: Vec<PathBuf> = installed(data_dir)
         .into_iter()
-        .find(|(pkg, other)| pkg == &ext.pkg && other != &jar)
-        .map(|(_, other)| other);
-    icons::persist_icon(&ext.icon_url, &jar, previous.as_deref(), data_dir);
-    finish(&ext.pkg, &jar, data_dir)
+        .filter(|(pkg, other)| pkg == &ext.pkg && other != &jar)
+        .map(|(_, other)| other)
+        .collect();
+    let remove_old = icons::persist_icon(&jar, &previous, data_dir);
+    finish(&ext.pkg, &jar, data_dir, remove_old)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -414,7 +415,7 @@ pub fn install_local(
     if let Some(pointer) = &pointer {
         icons::write_icon_sidecar(&jar, pointer)?;
     }
-    let result = finish(&local.pkg, &jar, data_dir)?;
+    let result = finish(&local.pkg, &jar, data_dir, true)?;
     if pointer.is_none() && icon.is_none() {
         icons::clear_icon_sidecar(&jar);
     }
@@ -438,11 +439,13 @@ fn save_key(jar: &Path, key: &str) -> Result<(), String> {
     crate::atomic_write(&jar.with_extension("key"), key.as_bytes())
 }
 
-fn finish(pkg: &str, jar: &Path, data_dir: &Path) -> Result<PathBuf, String> {
+fn finish(pkg: &str, jar: &Path, data_dir: &Path, remove_old: bool) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(jar.with_extension("removed"));
-    for (p, other) in installed(data_dir) {
-        if p == pkg && other != jar {
-            remove(&other, data_dir);
+    if remove_old {
+        for (p, other) in installed(data_dir) {
+            if p == pkg && other != jar {
+                remove(&other, data_dir);
+            }
         }
     }
     Ok(jar.to_path_buf())
@@ -577,7 +580,7 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::icons::tests::{hash, png, png_with, temp};
+    use crate::icons::tests::{hash, jar_with, jxl_16, png, png_with, register_jxl, temp};
     use crate::icons::{fetch_icon, icon_for, icons_dir, store_icon, sweep_icons};
     use crate::images::ICON_LIMIT;
     use sha2::Digest;
@@ -594,10 +597,6 @@ mod tests {
         let picked = dir.join("picked.jar");
         std::fs::write(&picked, b"jar").unwrap();
         local_from(picked, &serde_json::json!({ "pkg": pkg, "version": version, "name": "Mine", "key": "ab".repeat(32) })).unwrap()
-    }
-
-    fn serve(bytes: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
-        serve_many(vec![bytes])
     }
 
     fn serve_many(bodies: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
@@ -620,6 +619,33 @@ mod tests {
             }
         });
         (format!("http://{addr}/icon.png"), handle)
+    }
+
+    fn set_old_mtime(path: &Path) -> std::time::SystemTime {
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        old
+    }
+
+    fn unreachable_icon_url() -> String {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/icon.png",
+            closed.local_addr().unwrap().port()
+        );
+        drop(closed);
+        url
+    }
+
+    fn repo_jar(dir: &Path, pkg: &str, version: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+        let jar = jar_path(dir, pkg, version).unwrap();
+        std::fs::write(&jar, jar_with(entries)).unwrap();
+        jar
     }
 
     /// Spelled out with no `..` so a new field stops this compiling until it's saved in `save_index` and read in `load_index`.
@@ -937,30 +963,32 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_install_saves_its_icon_and_refreshes_on_update() {
+    fn a_repo_install_takes_its_icon_from_the_jar_and_refreshes_on_update() {
+        register_jxl();
         let dir = temp("repo-icon");
         let first = png();
-        let (url1, server1) = serve(first.clone());
+        let second = jxl_16();
         let mut e = ext(1);
         e.version = "1.0".into();
-        e.icon_url = url1;
-        let jar1 = jar_path(&dir, &e.pkg, &e.version).unwrap();
-        std::fs::write(&jar1, b"jar").unwrap();
+        e.icon_url = unreachable_icon_url();
+        let jar1 = repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.png", &first)]);
         let installed1 = install(&e, &dir).unwrap();
+        assert_eq!(installed1, jar1);
         assert_eq!(
             icon_for(&installed1, &dir).as_deref(),
-            Some(format!("icons/{}", hash(&first)).as_str())
+            Some(format!("icons/{}", hash(&first)).as_str()),
+            "the JAR icon is stored"
         );
-        server1.join().unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("icons").join(hash(&first))).unwrap(),
+            first
+        );
 
-        let second = png_with([10, 20, 30, 255]);
-        let (url2, server2) = serve(second.clone());
         let mut up = e.clone();
         up.version = "2.0".into();
-        up.icon_url = url2;
-        let jar2 = jar_path(&dir, &up.pkg, &up.version).unwrap();
-        std::fs::write(&jar2, b"jar").unwrap();
+        let jar2 = repo_jar(&dir, &up.pkg, &up.version, &[("res/icon.jxl", &second)]);
         let installed2 = install(&up, &dir).unwrap();
+        assert_eq!(installed2, jar2);
         assert_eq!(
             icon_for(&installed2, &dir).as_deref(),
             Some(format!("icons/{}", hash(&second)).as_str())
@@ -969,33 +997,200 @@ mod tests {
             !jar1.exists() && !jar1.with_extension("icon").exists(),
             "the old version and icon are gone"
         );
-        server2.join().unwrap();
+        assert!(
+            !dir.join("icons").join(hash(&first)).exists(),
+            "the replaced Managed icon is removed once the new pointer is committed"
+        );
+
+        let mut blocked = up.clone();
+        blocked.version = "3.0".into();
+        let jar3 = repo_jar(
+            &dir,
+            &blocked.pkg,
+            &blocked.version,
+            &[("res/icon.png", &first)],
+        );
+        std::fs::create_dir(jar3.with_extension("icon")).unwrap();
+        assert!(
+            install(&blocked, &dir).is_ok(),
+            "the install still succeeds"
+        );
+        assert!(
+            jar2.exists()
+                && icon_for(&jar2, &dir).as_deref()
+                    == Some(format!("icons/{}", hash(&second)).as_str()),
+            "the old version stays when the new Icon sidecar cannot be written"
+        );
+        assert!(dir.join("icons").join(hash(&second)).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn failed_icon_refresh_preserves_the_existing_icon() {
+    fn a_repo_update_reuses_an_unchanged_jar_icon() {
+        register_jxl();
+        let dir = temp("repo-icon-reuse");
+        let icon = jxl_16();
+        let mut e = ext(1);
+        e.version = "1.0".into();
+        e.icon_url = unreachable_icon_url();
+        repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.jxl", &icon)]);
+        let jar1 = install(&e, &dir).unwrap();
+        let managed_path = dir.join("icons").join(hash(&icon));
+        let old_blob = set_old_mtime(&managed_path);
+        let old_sidecar = set_old_mtime(&jar1.with_extension("icon"));
+
+        let installed = install(&e, &dir).unwrap();
+        assert_eq!(installed, jar1);
+        assert_eq!(
+            std::fs::metadata(&managed_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old_blob,
+            "unchanged bytes reuse the existing Managed icon"
+        );
+        assert_eq!(
+            std::fs::metadata(jar1.with_extension("icon"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old_sidecar,
+            "an unchanged pointer is not rewritten"
+        );
+
+        let mut up = e.clone();
+        up.version = "2.0".into();
+        let jar2 = repo_jar(&dir, &up.pkg, &up.version, &[("res/icon.jxl", &icon)]);
+        let installed = install(&up, &dir).unwrap();
+        assert_eq!(installed, jar2);
+        assert_eq!(
+            icon_for(&installed, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&icon)).as_str())
+        );
+        assert_eq!(
+            std::fs::metadata(&managed_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old_blob,
+            "an update with the same bytes keeps the Managed icon"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_jar_icon_falls_back_across_leftover_previous_versions() {
+        let dir = temp("multi-old-icon");
+        let first_icon = png_with([1, 2, 3, 255]);
+        let mut e = ext(1);
+        e.pkg = "my.ext".into();
+        e.version = "1.9".into();
+        e.icon_url = unreachable_icon_url();
+        let jar_old = repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.png", &first_icon)]);
+        install(&e, &dir).unwrap();
+        let previous = icon_for(&jar_old, &dir).unwrap();
+
+        let mut failed = e.clone();
+        failed.version = "1.10".into();
+        let jar_failed = repo_jar(
+            &dir,
+            &failed.pkg,
+            &failed.version,
+            &[("res/icon.png", &png_with([9, 9, 9, 255]))],
+        );
+        std::fs::create_dir(jar_failed.with_extension("icon")).unwrap();
+        assert!(install(&failed, &dir).is_ok());
+        assert!(jar_old.exists() && jar_failed.exists());
+
+        let mut next = e.clone();
+        next.version = "1.11".into();
+        let jar_next = repo_jar(&dir, &next.pkg, &next.version, &[("classes.dex", b"x")]);
+        let installed_next = install(&next, &dir).unwrap();
+        assert_eq!(installed_next, jar_next);
+        assert_eq!(
+            icon_for(&installed_next, &dir).as_deref(),
+            Some(previous.as_str()),
+            "the icon from the older surviving version is kept"
+        );
+        assert!(dir.join(&previous).exists());
+        assert!(!jar_old.exists() && !jar_failed.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_repo_install_and_update_make_no_cdn_request() {
+        let dir = temp("repo-no-cdn");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut e = ext(1);
+        e.version = "1.0".into();
+        e.icon_url = format!("http://{}/icon.png", listener.local_addr().unwrap());
+        let first = png();
+        let jar = repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.png", &first)]);
+        let installed = install(&e, &dir).unwrap();
+        assert_eq!(installed, jar);
+        assert_eq!(
+            icon_for(&installed, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&first)).as_str())
+        );
+        assert!(listener.accept().is_err(), "install makes no CDN request");
+
+        let second = png_with([10, 20, 30, 255]);
+        let mut up = e.clone();
+        up.version = "2.0".into();
+        repo_jar(&dir, &up.pkg, &up.version, &[("res/icon.png", &second)]);
+        let updated = install(&up, &dir).unwrap();
+        assert_eq!(
+            icon_for(&updated, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&second)).as_str())
+        );
+        assert!(listener.accept().is_err(), "update makes no CDN request");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_broken_jar_icon_keeps_the_previous_icon() {
         let dir = temp("failed-icon");
-        let source = dir.join("custom.png");
+        let source = dir.join("picked.png");
         std::fs::write(&source, png_with([10, 20, 30, 255])).unwrap();
         let v1 = install_local(&local(&dir, "my.ext", "1.0"), Some(&source), &dir).unwrap();
-        let custom = icon_for(&v1, &dir).unwrap();
+        let previous = icon_for(&v1, &dir).unwrap();
         let mut e = ext(1);
         e.pkg = "my.ext".into();
         e.version = "2.0".into();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        e.icon_url = format!("http://127.0.0.1:{port}/icon.png");
-        let jar2 = jar_path(&dir, &e.pkg, &e.version).unwrap();
-        std::fs::write(&jar2, b"jar").unwrap();
+        e.icon_url = unreachable_icon_url();
+        let jar2 = repo_jar(
+            &dir,
+            &e.pkg,
+            &e.version,
+            &[("res/icon.png", b"not an image")],
+        );
         let v2 = install(&e, &dir).unwrap();
+        assert_eq!(v2, jar2);
         assert_eq!(
             icon_for(&v2, &dir).as_deref(),
-            Some(custom.as_str()),
-            "a failed download keeps the custom icon"
+            Some(previous.as_str()),
+            "a broken JAR icon keeps the previous one and the install succeeds"
         );
+        assert!(dir.join(&previous).exists());
 
+        let mut missing = e.clone();
+        missing.version = "3.0".into();
+        let jar3 = repo_jar(
+            &dir,
+            &missing.pkg,
+            &missing.version,
+            &[("classes.dex", b"x")],
+        );
+        let v3 = install(&missing, &dir).unwrap();
+        assert_eq!(v3, jar3);
+        assert_eq!(
+            icon_for(&v3, &dir).as_deref(),
+            Some(previous.as_str()),
+            "a missing JAR icon keeps the previous one"
+        );
+        assert!(!jar2.exists());
+        assert!(dir.join(&previous).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1065,33 +1260,11 @@ mod tests {
     }
 
     #[test]
-    fn save_key_before_fetching_the_icon() {
-        use std::io::{Read, Write};
+    fn the_signing_key_is_saved_before_the_jar_icon() {
         let dir = temp("key-before-icon");
-        let jar = jar_path(&dir, "my.ext", "1.0").unwrap();
-        std::fs::write(&jar, b"jar").unwrap();
-        let key = "cd".repeat(32);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/icon.png", listener.local_addr().unwrap());
-        let key_file = jar.with_extension("key");
-        let expected = key.clone();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0; 4096];
-            let _ = stream.read(&mut buf);
-            assert_eq!(
-                std::fs::read_to_string(&key_file).unwrap(),
-                expected,
-                "the key must be saved before the icon is fetched"
-            );
-            let bytes = png();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            );
-            stream.write_all(head.as_bytes()).unwrap();
-            stream.write_all(&bytes).unwrap();
-        });
+        let icon = png();
+        let jar = repo_jar(&dir, "my.ext", "1.0", &[("res/icon.png", &icon)]);
+        std::fs::create_dir(jar.with_extension("key")).unwrap();
         let ext = Ext {
             pkg: "my.ext".into(),
             name: "Mine".into(),
@@ -1102,13 +1275,19 @@ mod tests {
             source_ids: vec![],
             sites: vec![],
             site: None,
-            icon_url: url,
+            icon_url: unreachable_icon_url(),
             jar_url: String::new(),
-            key,
+            key: "cd".repeat(32),
         };
-        install(&ext, &dir).unwrap();
-        server.join().unwrap();
-        assert!(icon_for(&jar, &dir).is_some());
+        assert!(
+            install(&ext, &dir).is_err(),
+            "a key that cannot be saved stops the install"
+        );
+        assert!(
+            !jar.with_extension("icon").exists(),
+            "no icon is handled before the key"
+        );
+        assert!(!icons_dir(&dir).join(hash(&icon)).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
