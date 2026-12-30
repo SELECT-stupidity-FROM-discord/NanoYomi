@@ -41,8 +41,10 @@ fn grid_fills_the_width() {
     assert_eq!(grid(100., 40., 24., CARD_W).0, 1);
 }
 
-/// Covers on disk are reused for this long before asking the site again.
+/// Cached images on disk are reused for this long before asking the source again.
 const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const ICON_TIMEOUT: Duration = Duration::from_secs(15);
+const ICON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -54,6 +56,22 @@ pub fn clear_cache() {
     if let Some(dir) = CACHE_DIR.get() {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+static ICON_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_icon_cache_dir(dir: PathBuf) {
+    let _ = ICON_CACHE_DIR.set(dir);
+}
+
+pub fn clear_icon_cache() {
+    if let Some(dir) = ICON_CACHE_DIR.get() {
+        clear_icon_cache_in(dir);
+    }
+}
+
+fn clear_icon_cache_in(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 static CUSTOM_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -178,6 +196,84 @@ fn fresh(path: &Path) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < CACHE_TTL))
+}
+
+fn icon_cache_file(dir: &Path, url: &str) -> PathBuf {
+    use sha2::Digest;
+    dir.join(format!("{:x}.img", sha2::Sha256::digest(url.as_bytes())))
+}
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(ICON_TIMEOUT))
+            .timeout_connect(Some(ICON_CONNECT_TIMEOUT))
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
+}
+
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let mut res = http_agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    res.body_mut()
+        .with_config()
+        .limit(images::ICON_LIMIT as u64)
+        .read_to_vec()
+        .map_err(|e| format!("{url}: {e}"))
+}
+
+fn read_cached_icon(path: &Path, fresh_only: bool) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > images::ICON_LIMIT as u64 {
+        return None;
+    }
+    if fresh_only {
+        let modified = meta.modified().ok()?;
+        if !modified.elapsed().is_ok_and(|age| age < CACHE_TTL) {
+            return None;
+        }
+    }
+    let bytes = std::fs::read(path).ok()?;
+    images::valid(&bytes).is_ok().then_some(bytes)
+}
+
+fn fetch_icon_url_in(cache: Option<&Path>, url: &str) -> Result<Vec<u8>, String> {
+    let path = cache.map(|dir| icon_cache_file(dir, url));
+    if let Some(bytes) = path.as_deref().and_then(|p| read_cached_icon(p, true)) {
+        return Ok(bytes);
+    }
+    let downloaded = fetch_url_bytes(url).and_then(|bytes| {
+        images::valid(&bytes)?;
+        Ok(bytes)
+    });
+    match downloaded {
+        Ok(bytes) => {
+            if let Some(target) = &path
+                && let Some(dir) = target.parent()
+            {
+                let saved = std::fs::create_dir_all(dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| crate::atomic_write(target, &bytes));
+                if let Err(e) = saved {
+                    eprintln!("icon cache: {}: {e}", target.display());
+                }
+            }
+            Ok(bytes)
+        }
+        Err(e) => path
+            .as_deref()
+            .and_then(|p| read_cached_icon(p, false))
+            .ok_or(e),
+    }
+}
+
+/// Fetches and validates a Preview icon URL through the shared seven-day disk cache.
+pub(crate) fn fetch_preview_icon(url: &str) -> Result<Vec<u8>, String> {
+    fetch_icon_url_in(ICON_CACHE_DIR.get().map(PathBuf::as_path), url)
 }
 
 /// Uses the disk copy while it's under a week old, or any old copy if the download fails.
@@ -434,7 +530,7 @@ pub enum Fetch {
         jar: PathBuf,
         picked: Option<PathBuf>,
     },
-    /// A tracker's search result, fetched without an extension
+    /// A tracker's search-result thumbnail, sharing the Preview icon cache.
     Thumb,
 }
 
@@ -450,11 +546,7 @@ async fn fetch(how: Fetch, cx: &mut gpui::AsyncApp, url: &str) -> Result<Picture
             let url = url.to_string();
             cx.background_executor()
                 .spawn(async move {
-                    images::decode_bytes(
-                        crate::icons::fetch_icon(&url, std::path::Path::new(""))?,
-                        images::fill(88, 128),
-                    )
-                    .await
+                    images::decode_bytes(fetch_preview_icon(&url)?, images::fill(88, 128)).await
                 })
                 .await
         }
@@ -971,4 +1063,135 @@ fn custom_cover_names_are_plain_files_and_copies_validate() {
     prune_custom_covers_in(&covers, &HashSet::new());
     assert!(!covers.join(&saved).exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+mod preview_icon_cache_tests {
+    use super::*;
+    use crate::icons::tests::{png, png_with, temp};
+    use std::io::{Read, Write};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn serve(bodies: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for bytes in bodies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0; 4096];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (format!("http://{addr}/icon.png"), handle)
+    }
+
+    fn expire(path: &Path) {
+        let old = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn preview_icons_are_cached_and_refreshed_after_a_week() {
+        let root = temp("preview-cache");
+        let cache = root.join("icon-cache");
+        let first = png_with([1, 2, 3, 255]);
+        let second = png_with([4, 5, 6, 255]);
+        let (base, server) = serve(vec![first.clone(), second.clone()]);
+        let url = format!("{base}?size=large");
+
+        let miss = fetch_icon_url_in(Some(&cache), &url).unwrap();
+        assert_eq!(miss, first, "a cache miss downloads the icon");
+        let file = icon_cache_file(&cache, &url);
+        let expected_name = format!(
+            "{:x}.img",
+            <sha2::Sha256 as sha2::Digest>::digest(url.as_bytes())
+        );
+        assert_eq!(
+            file.file_name().unwrap(),
+            expected_name.as_str(),
+            "saved as <sha256>.img under the full URL hash"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), first);
+
+        let hit = fetch_icon_url_in(Some(&cache), &url).unwrap();
+        assert_eq!(hit, first, "a fresh file skips the second network response");
+
+        expire(&file);
+        let refreshed = fetch_icon_url_in(Some(&cache), &url).unwrap();
+        assert_eq!(refreshed, second, "an expired file is refreshed");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            second,
+            "the cache is replaced"
+        );
+        server.join().unwrap();
+
+        let offline = fetch_icon_url_in(Some(&cache), &url).unwrap();
+        assert_eq!(offline, second, "a fresh file is reused offline");
+
+        expire(&file);
+        let stale = fetch_icon_url_in(Some(&cache), &url).unwrap();
+        assert_eq!(
+            stale, second,
+            "a failed refresh falls back to the stale file"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            second,
+            "the stale file stays"
+        );
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uncached = format!("http://{}/none.png", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(
+            fetch_icon_url_in(Some(&cache), &uncached).is_err(),
+            "no cached file and no network fails to the placeholder"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clearing_preview_icons_keeps_installed_icons() {
+        let root = temp("icon-cache-clear");
+        let cache = root.join("icon-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let url = "https://i.example/icon.png";
+        let cached = icon_cache_file(&cache, url);
+        std::fs::write(&cached, png()).unwrap();
+
+        let pointer = crate::icons::store_icon(&root, &png()).unwrap();
+        let ext = root.join("extensions");
+        std::fs::create_dir_all(&ext).unwrap();
+        let jar = ext.join("my.ext-1.0.jar");
+        std::fs::write(&jar, b"jar").unwrap();
+        std::fs::write(jar.with_extension("icon"), &pointer).unwrap();
+
+        clear_icon_cache_in(&cache);
+
+        assert!(
+            !cache.exists(),
+            "only the preview cache directory is removed"
+        );
+        assert!(root.join(&pointer).is_file(), "the Managed icon stays");
+        assert_eq!(
+            crate::icons::icon_for(&jar, &root).as_deref(),
+            Some(pointer.as_str()),
+            "the Icon sidecar and its Managed icon still resolve"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

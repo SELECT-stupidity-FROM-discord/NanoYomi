@@ -5,12 +5,9 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use crate::images::ICON_LIMIT;
 
-const ICON_TIMEOUT: Duration = Duration::from_secs(15);
-const ICON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Caps how many `res/` images one archive can make the installer inspect.
 const MAX_ICON_CANDIDATES: usize = 128;
 /// Enough of an image to read its header dimensions before ranking it.
@@ -97,29 +94,11 @@ pub fn displayed_icon(icons: &HashMap<String, String>, pkg: &str, index_url: &st
 /// Loads a Managed icon pointer or fetches an icon URL; sidecars only pass managed pointers.
 pub fn fetch_icon(url: &str, data_dir: &Path) -> Result<Vec<u8>, String> {
     if is_url(url) {
-        let bytes = fetch_url_bytes(url)?;
-        crate::images::valid(&bytes)?;
-        return Ok(bytes);
+        return crate::covers::fetch_preview_icon(url);
     }
     let path = managed_icon(&icons_dir(data_dir), url)
         .ok_or_else(|| format!("{url}: not a managed pointer"))?;
     read_icon_file(&path)
-}
-
-fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(ICON_TIMEOUT))
-        .timeout_connect(Some(ICON_CONNECT_TIMEOUT))
-        .build();
-    let mut res = ureq::Agent::new_with_config(config)
-        .get(url)
-        .call()
-        .map_err(|e| format!("{url}: {e}"))?;
-    res.body_mut()
-        .with_config()
-        .limit(ICON_LIMIT as u64)
-        .read_to_vec()
-        .map_err(|e| format!("{url}: {e}"))
 }
 
 /// The largest valid image directly under `res/` in a JAR, so installs need no CDN.

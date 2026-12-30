@@ -1851,6 +1851,7 @@ fn main() {
         return ask_to_update();
     }
     covers::set_cache_dir(data_dir.join("covers"));
+    covers::set_icon_cache_dir(data_dir.join("icon-cache"));
     covers::set_custom_dir(data_dir.join("custom_covers"));
     thumbs::set_dir(data_dir.join("bookmark_thumbs"));
     cache_db::open(&data_dir.join("cache.db"));
