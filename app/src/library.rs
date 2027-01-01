@@ -926,15 +926,18 @@ impl Library {
 
     fn cover_of(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
         let s = &self.series[ix];
-        let source = self.registry.read(cx).source(&s.source);
+        let source = self
+            .registry
+            .read(cx)
+            .source_or_saved(&s.source, &s.source_name);
         let url = s.manga["thumbnailUrl"].as_str().map(str::to_string);
         let custom = s.custom_cover.clone();
         self.covers.get_custom(
             &self.cache,
             custom.as_deref(),
-            source.map(Fetch::Cover),
+            source.installed.then(|| Fetch::Cover(source.clone())),
             url.as_deref(),
-            None,
+            |c| c.folder(&source, s.title()),
             |l: &mut Library| &mut l.covers,
             cx,
         )

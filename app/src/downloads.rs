@@ -315,38 +315,49 @@ pub fn scan() -> Vec<Found> {
             .filter(|p| p.is_dir())
             .collect()
     };
-    let name = |p: &Path| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string()
-    };
-    let mut found: Vec<Found> = subdirs(&root)
+    let mut all: Vec<Found> = subdirs(&root)
         .into_iter()
         .flat_map(|source| {
             subdirs(&source)
                 .into_iter()
                 .map(move |series| (source.clone(), series))
         })
-        .filter_map(|(source, series)| {
-            let names = chapter_names(&series);
-            let saved: Value = std::fs::read(series.join(SIDECAR))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-            (!names.is_empty()).then(|| Found {
-                dir: series.clone(),
-                source_dir: name(&source),
-                title: saved["manga"]["title"]
-                    .as_str()
-                    .map_or_else(|| name(&series), str::to_string),
-                names,
-                saved,
-            })
-        })
+        .filter_map(|(source, series)| found(name(&source), series))
         .collect();
-    found.sort_by_key(|f| f.title.to_lowercase());
-    found
+    all.sort_by_key(|f| f.title.to_lowercase());
+    all
+}
+
+fn name(p: &Path) -> String {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn found(source_dir: String, series: PathBuf) -> Option<Found> {
+    let names = chapter_names(&series);
+    if names.is_empty() {
+        return None;
+    }
+    let saved: Value = std::fs::read(series.join(SIDECAR))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    Some(Found {
+        source_dir,
+        title: saved["manga"]["title"]
+            .as_str()
+            .map_or_else(|| name(&series), str::to_string),
+        dir: series,
+        names,
+        saved,
+    })
+}
+
+pub fn find(source: &Source, title: &str) -> Option<Found> {
+    let dir = series_dir(source, title)?;
+    found(name(dir.parent()?), dir)
 }
 
 /// Keeps the series' details and its downloaded chapters next to the files, so they can be browsed without the extension.

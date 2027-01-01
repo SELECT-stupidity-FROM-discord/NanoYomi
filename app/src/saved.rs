@@ -208,7 +208,7 @@ impl Saved {
             custom.as_deref(),
             how,
             url.as_deref(),
-            Some(&row.folder),
+            |_| Some(row.folder.clone()),
             field,
             cx,
         );

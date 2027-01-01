@@ -395,10 +395,31 @@ async fn load_local(series: PathBuf, chapter: Option<String>) -> Result<Picture,
 }
 
 /// A downloaded series' folder, its earliest chapter and the key its own cover is cached under
+#[derive(Clone)]
 pub struct Folder {
     pub dir: PathBuf,
     pub chapter: Option<String>,
     pub key: String,
+}
+
+impl Folder {
+    fn new(found: crate::downloads::Found) -> Self {
+        let mut names = found.names;
+        // Only the saved chapters have numbers
+        let mut chapters: Vec<Value> = found.saved["chapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| names.remove(&chapter_name(c)))
+            .cloned()
+            .collect();
+        chapters.extend(names.into_iter().map(|n| json!({ "name": n })));
+        Folder {
+            key: local_key(&found.dir),
+            chapter: earliest_chapter(&chapters),
+            dir: found.dir,
+        }
+    }
 }
 
 pub enum Fetch {
@@ -621,9 +642,24 @@ pub struct Covers {
     failed: HashSet<String>,
     /// Not on disk while its extension isn't loaded. Tried again once there's a source to fetch from.
     missing: HashSet<String>,
+    /// Kept until the disk changes
+    folders: HashMap<(String, String, String), Option<Folder>>,
+    disk_seen: u64,
 }
 
 impl Covers {
+    pub fn folder(&mut self, source: &Source, title: &str) -> Option<Folder> {
+        let disk = crate::downloads::disk_gen();
+        if self.disk_seen != disk {
+            self.disk_seen = disk;
+            self.folders.clear();
+        }
+        self.folders
+            .entry((source.id.clone(), source.lang.clone(), title.into()))
+            .or_insert_with(|| crate::downloads::find(source, title).map(Folder::new))
+            .clone()
+    }
+
     /// Like `get_or_borrow`, but prefers the user's custom cover when present on disk.
     #[allow(clippy::too_many_arguments)]
     pub fn get_custom<V: 'static>(
@@ -632,7 +668,7 @@ impl Covers {
         custom: Option<&str>,
         how: Option<Fetch>,
         url: Option<&str>,
-        folder: Option<&Folder>,
+        folder: impl FnOnce(&mut Covers) -> Option<Folder>,
         field: fn(&mut V) -> &mut Covers,
         cx: &mut Context<V>,
     ) -> Option<Arc<RenderImage>> {
@@ -658,7 +694,7 @@ impl Covers {
         cache: &Entity<ImageCache>,
         how: Option<Fetch>,
         url: Option<&str>,
-        folder: Option<&Folder>,
+        folder: impl FnOnce(&mut Covers) -> Option<Folder>,
         field: fn(&mut V) -> &mut Covers,
         cx: &mut Context<V>,
     ) -> Option<Arc<RenderImage>> {
@@ -666,16 +702,17 @@ impl Covers {
         let image = self.get(cache, how, url, field, cx);
         let gave_up =
             url.is_none_or(|u| self.failed.contains(u) || (offline && self.missing.contains(u)));
-        match folder {
-            Some(f) if image.is_none() && gave_up => self.get(
-                cache,
-                Some(Fetch::Local(f.dir.clone(), f.chapter.clone())),
-                Some(&f.key),
-                field,
-                cx,
-            ),
-            _ => image,
+        if image.is_some() || !gave_up {
+            return image;
         }
+        let f = folder(self)?;
+        self.get(
+            cache,
+            Some(Fetch::Local(f.dir, f.chapter)),
+            Some(&f.key),
+            field,
+            cx,
+        )
     }
 
     /// The cover if it's decoded, otherwise starts loading it and redraws when it's in.
@@ -857,6 +894,23 @@ fn a_series_folder_stands_in_for_its_cover() {
     }
     zip.finish().unwrap();
     assert_eq!(first_page(&root, "Chapter 2").unwrap(), b"p9.png");
+
+    let folder = |saved: Value| {
+        Folder::new(crate::downloads::Found {
+            dir: root.clone(),
+            source_dir: "Local (ALL)".into(),
+            title: "Mine".into(),
+            names: ["Chapter 1", "Chapter 2"].map(String::from).into(),
+            saved,
+        })
+    };
+    let chapter = |saved| folder(saved).chapter;
+    assert_eq!(chapter(Value::Null).as_deref(), Some("Chapter 1"));
+    let saved = json!({ "chapters": [
+        { "name": "Chapter 2", "chapterNumber": 0.5 },
+        { "name": "Deleted", "chapterNumber": 0.1 },
+    ] });
+    assert_eq!(chapter(saved).as_deref(), Some("Chapter 2"));
 
     let before = local_key(&root);
     assert!(cover_files(&root).is_empty());

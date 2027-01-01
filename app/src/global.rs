@@ -186,7 +186,7 @@ impl GlobalSearch {
                                 custom.as_deref(),
                                 Some(Fetch::Cover(source.clone())),
                                 url.as_deref(),
-                                None,
+                                |_| None,
                                 |g: &mut GlobalSearch| &mut g.covers,
                                 cx,
                             )
