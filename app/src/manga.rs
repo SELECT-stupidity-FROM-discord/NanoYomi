@@ -1,7 +1,7 @@
 //! One series: details, then its chapters, in one scrolling list (some series have thousands).
 //! Chapters can be searched and filtered by scanlator, which on multi-language sources means by language too.
 
-use crate::covers::{Covers, Fetch, Folder, earliest_chapter, local_key};
+use crate::covers::{Covers, Fetch};
 use crate::images::ImageCache;
 use crate::input::{InputEvent, TextInput, ime_hook};
 use crate::scrollbar;
@@ -70,8 +70,6 @@ pub struct MangaView {
     backdrop: Option<(Arc<gpui::RenderImage>, Arc<gpui::RenderImage>)>,
     /// Whether that copy was made for a light theme
     backdrop_light: bool,
-    /// Set for a series opened from Downloaded, which can borrow its cover from disk
-    folder: Option<Folder>,
     zoom: Option<Zoom>,
     /// Where the small cover is on screen.
     thumb_at: std::rc::Rc<std::cell::Cell<Bounds<gpui::Pixels>>>,
@@ -236,17 +234,7 @@ impl MangaView {
             .filter(|t| !t.trim().is_empty())
             .map(crate::rich::parse)
             .unwrap_or_default();
-        let title = manga["title"].as_str().unwrap_or_default();
-        let folder = is_local
-            .then(|| crate::downloads::series_dir(&source, title))
-            .flatten()
-            .map(|dir| Folder {
-                key: local_key(&dir),
-                chapter: earliest_chapter(&chapters),
-                dir,
-            });
         let mut view = MangaView {
-            folder,
             source,
             cache,
             store,
@@ -1845,7 +1833,7 @@ impl MangaView {
             custom.as_deref(),
             fetch,
             url.as_deref(),
-            self.folder.as_ref(),
+            |c| c.folder(&self.source, self.manga["title"].as_str()?),
             |m: &mut MangaView| &mut m.covers,
             cx,
         );

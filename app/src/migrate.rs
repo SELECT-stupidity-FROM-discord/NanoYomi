@@ -778,7 +778,7 @@ impl Migrate {
                     custom,
                     how,
                     manga["thumbnailUrl"].as_str(),
-                    None,
+                    |c| c.folder(source, manga["title"].as_str()?),
                     |m: &mut Migrate| &mut m.covers,
                     cx,
                 );
@@ -1417,7 +1417,7 @@ impl Render for Migrate {
                                     custom.as_deref(),
                                     Some(Fetch::Cover(source.clone())),
                                     url.as_deref(),
-                                    None,
+                                    |_| None,
                                     |v: &mut Migrate| &mut v.covers,
                                     cx,
                                 )

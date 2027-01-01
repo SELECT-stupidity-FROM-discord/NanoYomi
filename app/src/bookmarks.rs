@@ -416,15 +416,18 @@ impl Bookmarks {
                 cx,
             );
         }
-        let source = self.registry.read(cx).source(&r.source);
+        let source = self
+            .registry
+            .read(cx)
+            .source_or_saved(&r.source, &r.source_name);
         let url = r.manga["thumbnailUrl"].as_str().map(str::to_string);
         let custom = r.custom_cover.clone();
         self.covers.get_custom(
             &self.cache,
             custom.as_deref(),
-            source.map(Fetch::Cover),
+            source.installed.then(|| Fetch::Cover(source.clone())),
             url.as_deref(),
-            None,
+            |c| c.folder(&source, &r.title),
             |b: &mut Bookmarks| &mut b.covers,
             cx,
         )

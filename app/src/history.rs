@@ -70,17 +70,19 @@ impl History {
     }
 
     fn card(&mut self, i: usize, now: i64, cx: &mut Context<Self>) -> AnyElement {
-        let source = self.registry.read(cx).source(&self.rows[i].source);
-        let url = self.rows[i].manga["thumbnailUrl"]
-            .as_str()
-            .map(str::to_string);
-        let custom = self.rows[i].custom_cover.clone();
+        let s = &self.rows[i];
+        let source = self
+            .registry
+            .read(cx)
+            .source_or_saved(&s.source, &s.source_name);
+        let url = s.manga["thumbnailUrl"].as_str().map(str::to_string);
+        let custom = s.custom_cover.clone();
         let image = self.covers.get_custom(
             &self.cache,
             custom.as_deref(),
-            source.map(Fetch::Cover),
+            source.installed.then(|| Fetch::Cover(source.clone())),
             url.as_deref(),
-            None,
+            |c| c.folder(&source, s.title()),
             |h: &mut History| &mut h.covers,
             cx,
         );

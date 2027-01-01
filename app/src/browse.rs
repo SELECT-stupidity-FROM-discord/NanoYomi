@@ -341,7 +341,7 @@ impl Browse {
             custom.as_deref(),
             self.source.clone().map(Fetch::Cover),
             url.as_deref(),
-            None,
+            |_| None,
             |b: &mut Browse| &mut b.covers,
             cx,
         );
