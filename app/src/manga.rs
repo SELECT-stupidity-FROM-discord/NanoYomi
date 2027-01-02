@@ -299,6 +299,10 @@ impl MangaView {
             _subs: subs,
         };
         view.update(cx);
+        if !is_local {
+            let store = view.store.clone();
+            store.update(cx, |s, cx| s.pull_tracks(&view.source.id, view.url(), cx));
+        }
         view
     }
 

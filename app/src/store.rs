@@ -73,6 +73,9 @@ pub struct Series {
     /// Tracker entries, as Mihon's backup keeps them.
     #[serde(default)]
     pub tracks: Vec<Track>,
+    /// Chapters read that a tracker doesn't have yet
+    #[serde(default)]
+    pub unsent_reads: Vec<Track>,
     //
     #[serde(default)]
     pub independent_chapters: bool,
@@ -212,6 +215,7 @@ impl Series {
             custom_cover: None,
             reader_zoom: None,
             auto_download: None,
+            unsent_reads: vec![],
         }
     }
 
@@ -757,6 +761,7 @@ fn join(s: &mut Series, other: &Series, new: &[Value]) {
             s.tracks.push(t);
         }
     }
+    s.unsent_reads.extend(other.unsent_reads);
     for c in other.categories {
         if !s.categories.contains(&c) {
             s.categories.push(c);
@@ -1263,6 +1268,8 @@ pub struct Store {
     sync_again: bool,
     /// The last tracker update that failed, shown on the series page.
     pub track_error: Option<String>,
+    /// Edits waiting behind a running request
+    track_changes: HashMap<((String, String), i64), Vec<crate::track::Change>>,
     pub update: Option<crate::update::Update>,
     pub update_note: &'static str,
     history_undo: Vec<HistoryEntry>,
@@ -1493,6 +1500,7 @@ impl Store {
             sync_again: false,
             sync_status: SyncStatus::Idle,
             track_error: None,
+            track_changes: HashMap::new(),
             update: None,
             update_note: "",
             history_undo: vec![],
@@ -1646,8 +1654,16 @@ impl Store {
             .collect();
         let key = (s.source.clone(), s.url().to_string());
         for t in moved {
-            self.push_track(key.clone(), t, cx);
+            let tracker = t.tracker;
+            if self.login(tracker).is_none() {
+                continue;
+            }
+            let s = &mut self.data.series[ix];
+            s.unsent_reads.retain(|u| u.tracker != tracker);
+            s.unsent_reads.push(t);
+            self.sync_track(key.clone(), tracker, Some(Box::new(|_| {})), cx);
         }
+        self.save_soon(cx);
     }
 
     pub fn dir(&self) -> std::path::PathBuf {
@@ -2286,47 +2302,200 @@ impl Store {
     ) {
         match login {
             Some(l) => self.data.trackers.insert(tracker, l),
-            None => self.data.trackers.remove(&tracker),
+            None => {
+                for s in &mut self.data.series {
+                    s.unsent_reads.retain(|u| u.tracker != tracker);
+                }
+                self.data.trackers.remove(&tracker)
+            }
         };
         self.save_soon(cx);
         cx.notify();
     }
 
-    /// Saves a track and sends it, refreshing the sign-in first if needed.
-    pub fn push_track(&mut self, key: (String, String), mut t: Track, cx: &mut Context<Self>) {
-        let Some(login) = self.login(t.tracker).cloned() else {
+    /// Edits a track here, then the site's newer copy.
+    pub fn push_track(
+        &mut self,
+        key: (String, String),
+        t: Track,
+        change: impl FnOnce(&mut Track) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let tracker = t.tracker;
+        if self.login(tracker).is_none() {
+            return;
+        }
+        self.put_track(&key, t, cx);
+        self.sync_track(key, tracker, Some(Box::new(change)), cx);
+    }
+
+    pub fn pull_tracks(&mut self, source: &str, url: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.get(source, url) else {
             return;
         };
-        self.put_track(&key, t.clone(), cx);
-        cx.spawn(async move |this, cx| {
-            let tracker = t.tracker;
-            let (fresh, result) = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::track::signed_in(tracker, login, move |l| {
-                        crate::track::push(l, &mut t)?;
-                        Ok(t)
+        let key = (s.source.clone(), s.url().to_string());
+        let trackers: Vec<i64> = s.tracks.iter().map(|t| t.tracker).collect();
+        for tracker in trackers {
+            self.sync_track(key.clone(), tracker, None, cx);
+        }
+    }
+
+    /// Sends chapters read while offline.
+    pub fn retry_tracks(&mut self, cx: &mut Context<Self>) {
+        let waiting: Vec<_> = self
+            .data
+            .series
+            .iter()
+            .flat_map(|s| {
+                let key = (s.source.clone(), s.url().to_string());
+                s.unsent_reads
+                    .iter()
+                    .filter(|u| {
+                        s.tracks
+                            .iter()
+                            .any(|t| (t.tracker, t.media_id) == (u.tracker, u.media_id))
                     })
-                })
-                .await;
-            let _ = this.update(cx, |store, cx| {
-                if let Some(l) = fresh {
-                    store.set_login(tracker, Some(l), cx);
+                    .map(move |u| (key.clone(), u.tracker))
+            })
+            .collect();
+        for (key, tracker) in waiting {
+            self.sync_track(key, tracker, None, cx);
+        }
+    }
+
+    /// One request at a time, so quick edits don't clash.
+    fn sync_track(
+        &mut self,
+        key: (String, String),
+        tracker: i64,
+        change: Option<crate::track::Change>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = (key, tracker);
+        if let Some(waiting) = self.track_changes.get_mut(&id) {
+            waiting.extend(change);
+            return;
+        }
+        self.track_changes
+            .insert(id.clone(), change.into_iter().collect());
+        cx.spawn(async move |this, cx| {
+            while let Ok(Some((login, local, unsent, mut changes))) =
+                this.update(cx, |store, _| store.next_track(&id))
+            {
+                let media = local.media_id;
+                let sent = unsent.as_ref().map_or(0., |u| u.last_read);
+                if let Some(u) = unsent {
+                    changes.insert(0, Box::new(move |t| crate::track::catch_up(t, &u)));
                 }
-                match result {
-                    Ok(t) => {
-                        store.put_track(&key, t, cx);
-                        store.track_error = None;
-                    }
-                    Err(e) => {
-                        eprintln!("{}: {e}", crate::track::name(tracker));
-                        store.track_error = Some(format!("{}: {e}", crate::track::name(tracker)));
-                        cx.notify();
-                    }
+                let (fresh, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::track::signed_in(tracker, login, |l| {
+                            crate::track::update(l, local, changes)
+                        })
+                    })
+                    .await;
+                let more = this.update(cx, |store, cx| {
+                    store.finish_track(&id, media, sent, fresh, result, cx)
+                });
+                if !more.unwrap_or(false) {
+                    break;
                 }
-            });
+            }
         })
         .detach();
+    }
+
+    fn next_track(
+        &mut self,
+        id: &((String, String), i64),
+    ) -> Option<(
+        crate::track::Login,
+        Track,
+        Option<Track>,
+        Vec<crate::track::Change>,
+    )> {
+        let next = self.login(id.1).cloned().zip(self.track(id).cloned());
+        let Some((login, local)) = next else {
+            self.track_changes.remove(id);
+            return None;
+        };
+        let changes = self.track_changes.get_mut(id).map(std::mem::take)?;
+        let unsent = self.get(&id.0.0, &id.0.1).and_then(|s| {
+            s.unsent_reads
+                .iter()
+                .filter(|u| u.tracker == id.1 && u.media_id == local.media_id)
+                .max_by(|a, b| a.last_read.total_cmp(&b.last_read))
+                .cloned()
+        });
+        Some((login, local, unsent, changes))
+    }
+
+    /// True when more edits came in meanwhile.
+    fn finish_track(
+        &mut self,
+        id: &((String, String), i64),
+        media: i64,
+        sent: f32,
+        fresh: Option<crate::track::Login>,
+        result: Result<Track, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tracker = id.1;
+        let name = crate::track::name(tracker);
+        if let (Some(f), Some(l)) = (fresh, self.login(tracker).cloned()) {
+            let login = crate::track::Login {
+                access: f.access,
+                refresh: f.refresh,
+                expires: f.expires,
+                ..l
+            };
+            self.set_login(tracker, Some(login), cx);
+        }
+        let more = self.track_changes.get(id).is_some_and(|c| !c.is_empty());
+        if !more {
+            self.track_changes.remove(id);
+        }
+        match result {
+            Ok(t) => {
+                if let Some(ix) = find_series(&self.data.series, &id.0.0, &id.0.1) {
+                    let unsent_reads = &mut self.data.series[ix].unsent_reads;
+                    let had = unsent_reads.len();
+                    unsent_reads.retain(|u| {
+                        u.tracker != tracker || u.media_id != media || u.last_read > sent
+                    });
+                    if unsent_reads.len() != had {
+                        self.save_soon(cx);
+                    }
+                }
+                // It may have been unlinked meanwhile
+                let moved = self
+                    .track(id)
+                    .is_some_and(|now| now.media_id == media && *now != t);
+                if moved && !more {
+                    self.put_track(&id.0, t, cx);
+                }
+                if self
+                    .track_error
+                    .as_ref()
+                    .is_some_and(|e| e.starts_with(name))
+                {
+                    self.track_error = None;
+                    cx.notify();
+                }
+            }
+            Err(e) => {
+                eprintln!("{name}: {e}");
+                self.track_error = Some(format!("{name}: {e}"));
+                cx.notify();
+            }
+        }
+        more
+    }
+
+    fn track(&self, id: &((String, String), i64)) -> Option<&Track> {
+        let s = self.get(&id.0.0, &id.0.1)?;
+        s.tracks.iter().find(|t| t.tracker == id.1)
     }
 
     /// Replaces or adds a series' entry for that tracker, or removes it when `t.media_id` is 0.
@@ -2336,9 +2505,16 @@ impl Store {
                 .iter_mut()
                 .find(|s| s.source == key.0 && s.url() == key.1)
             {
-                s.tracks.retain(|x| x.tracker != t.tracker);
-                if t.media_id != 0 {
-                    s.tracks.push(t);
+                s.unsent_reads
+                    .retain(|u| u.tracker != t.tracker || u.media_id == t.media_id);
+                let at = s.tracks.iter().position(|x| x.tracker == t.tracker);
+                match at {
+                    Some(i) if t.media_id == 0 => {
+                        s.tracks.remove(i);
+                    }
+                    Some(i) => s.tracks[i] = t,
+                    None if t.media_id != 0 => s.tracks.push(t),
+                    None => {}
                 }
             }
         });

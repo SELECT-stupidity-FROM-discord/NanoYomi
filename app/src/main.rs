@@ -1020,6 +1020,18 @@ impl Root {
             }
         })
         .detach();
+        cx.spawn({
+            let store = store.clone();
+            async move |_, cx| {
+                loop {
+                    cx.update(|cx| store.update(cx, |s, cx| s.retry_tracks(cx)));
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(300))
+                        .await;
+                }
+            }
+        })
+        .detach();
         let registry_bg = registry.clone();
         let store_bg = store.clone();
         cx.spawn(async move |_, cx| {

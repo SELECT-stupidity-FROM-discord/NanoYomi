@@ -1119,16 +1119,27 @@ pub fn bind(tracker: i64, login: &Login, found: &Found, read: f32) -> Result<Tra
         total: found.chapters,
         ..Track::default()
     };
-    let listed = if tracker == KITSU {
-        kitsu_entry(login, &mut t)?
-    } else if tracker == MANGAUPDATES {
-        mu_entry(login, &mut t)
-    } else if tracker == MANGABAKA {
-        mb_entry(login, &mut t)?
-    } else if tracker == MAL {
+    let listed = entry(login, &mut t)?.is_some();
+    if !listed {
+        t.status = plan(tracker);
+    }
+    if advance(&mut t, read, now_ms()) || !listed {
+        send(login, &mut t, listed)?;
+    }
+    Ok(t)
+}
+
+fn entry(login: &Login, t: &mut Track) -> Result<Option<()>, String> {
+    match t.tracker {
+        KITSU => return kitsu_entry(login, t),
+        MANGAUPDATES => return mu_entry(login, t),
+        MANGABAKA => return mb_entry(login, t),
+        _ => {}
+    }
+    let listed = if t.tracker == MAL {
         let v = mal_get(
             login,
-            &format!("https://api.myanimelist.net/v2/manga/{}", found.id),
+            &format!("https://api.myanimelist.net/v2/manga/{}", t.media_id),
             &[(
                 "fields",
                 "num_chapters,my_list_status{start_date,finish_date}",
@@ -1151,7 +1162,7 @@ pub fn bind(tracker: i64, login: &Login, found: &Found, read: f32) -> Result<Tra
             ANILIST_GRAPHQL,
             login,
             "query ($u: Int, $m: Int) { Page { mediaList(userId: $u, type: MANGA, mediaId: $m) { id status scoreRaw: score(format: POINT_100) progress private startedAt { year month day } completedAt { year month day } } } }",
-            json!({ "u": login.user_id, "m": found.id }),
+            json!({ "u": login.user_id, "m": t.media_id }),
         )?;
         v["Page"]["mediaList"]
             .as_array()
@@ -1166,31 +1177,89 @@ pub fn bind(tracker: i64, login: &Login, found: &Found, read: f32) -> Result<Tra
                 t.finished = fuzzy_ms(&e["completedAt"]);
             })
     };
-    if listed.is_none() {
-        t.status = plan(tracker);
-        if tracker == MANGAUPDATES {
-            // MangaUpdates only updates series already on a list.
-            call(
-                login,
-                "POST",
-                &format!("{MU}/lists/series"),
-                Some(json!([{ "series": { "id": t.media_id }, "list_id": t.status }])),
-            )?;
-        }
+    Ok(listed)
+}
+
+pub type Change = Box<dyn FnOnce(&mut Track) + Send>;
+
+/// Applies `changes` to the site's entry, not the local one.
+pub fn update(login: &Login, local: Track, changes: Vec<Change>) -> Result<Track, String> {
+    reconcile(
+        local,
+        changes,
+        |t| entry(login, t),
+        |t, listed| send(login, t, listed),
+    )
+}
+
+fn reconcile(
+    mut t: Track,
+    changes: Vec<Change>,
+    entry: impl FnOnce(&mut Track) -> Result<Option<()>, String>,
+    send: impl FnOnce(&mut Track, bool) -> Result<(), String>,
+) -> Result<Track, String> {
+    let listed = entry(&mut t)?.is_some();
+    if changes.is_empty() {
+        return Ok(t);
     }
-    let caught_up = advance(&mut t, read, now_ms());
-    if listed.is_none() || caught_up {
-        if tracker == MANGABAKA && listed.is_none() {
-            mb_add(login, &t)?;
-        } else {
-            push(login, &mut t)?;
-        }
+    let before = t.clone();
+    for change in changes {
+        change(&mut t);
+    }
+    if !listed || t != before {
+        send(&mut t, listed)?;
     }
     Ok(t)
 }
 
+/// Moves `t` up to an earlier read, keeping its dates.
+pub fn catch_up(t: &mut Track, read: &Track) {
+    let before = (t.started, t.finished);
+    if !advance(t, read.last_read, now_ms()) {
+        return;
+    }
+    if t.started != before.0 && read.started != 0 {
+        t.started = read.started;
+    }
+    if t.finished != before.1 && read.finished != 0 {
+        t.finished = read.finished;
+    }
+}
+
+/// Copies what changed between `before` and `after`.
+pub fn repeat_edit(t: &mut Track, before: &Track, after: &Track) {
+    if after.status != before.status {
+        t.status = after.status;
+    }
+    if after.last_read != before.last_read {
+        t.last_read = after.last_read;
+    }
+    if after.score != before.score {
+        t.score = after.score;
+    }
+}
+
+/// Some sites need the entry added first.
+fn send(login: &Login, t: &mut Track, listed: bool) -> Result<(), String> {
+    if !listed {
+        match t.tracker {
+            MANGABAKA => return mb_add(login, t),
+            MANGAUPDATES => {
+                call(
+                    login,
+                    "POST",
+                    &format!("{MU}/lists/series"),
+                    Some(json!([{ "series": { "id": t.media_id }, "list_id": t.status }])),
+                )?;
+            }
+            _ => t.library_id = 0,
+        }
+    }
+    push(login, t)
+}
+
 /// Sends a track's status, progress, score and dates.
-pub fn push(login: &Login, t: &mut Track) -> Result<(), String> {
+fn push(login: &Login, t: &mut Track) -> Result<(), String> {
     match t.tracker {
         KITSU => return kitsu_push(login, t),
         MANGAUPDATES => return mu_push(login, t),
@@ -1403,26 +1472,27 @@ fn mu_search(login: &Login, query: &str) -> Result<Vec<Found>, String> {
         .collect())
 }
 
-/// Fills `t` from your MangaUpdates lists. Any failure counts as not listed, as in Mihon.
-fn mu_entry(login: &Login, t: &mut Track) -> Option<()> {
-    let v = call(
-        login,
-        "GET",
-        &format!("{MU}/lists/series/{}", t.media_id),
-        None,
-    )
-    .ok()?;
+/// None when it isn't listed, not when a request fails.
+fn mu_get(login: &Login, url: &str) -> Result<Option<Value>, String> {
+    let res = agent()
+        .get(url)
+        .header("Authorization", format!("Bearer {}", login.access))
+        .call();
+    match res {
+        Err(ureq::Error::StatusCode(c)) if c < 500 && c != 401 && c != 429 => Ok(None),
+        other => read(other).map(Some),
+    }
+}
+
+fn mu_entry(login: &Login, t: &mut Track) -> Result<Option<()>, String> {
+    let Some(v) = mu_get(login, &format!("{MU}/lists/series/{}", t.media_id))? else {
+        return Ok(None);
+    };
+    let rating = mu_get(login, &format!("{MU}/series/{}/rating", t.media_id))?;
     t.status = v["list_id"].as_i64().unwrap_or(0);
     t.last_read = v["status"]["chapter"].as_f64().unwrap_or(0.) as f32;
-    let rating = call(
-        login,
-        "GET",
-        &format!("{MU}/series/{}/rating", t.media_id),
-        None,
-    )
-    .ok();
     t.score = rating.and_then(|r| r["rating"].as_f64()).unwrap_or(0.) as f32;
-    Some(())
+    Ok(Some(()))
 }
 
 fn mu_push(login: &Login, t: &mut Track) -> Result<(), String> {
@@ -1728,6 +1798,115 @@ mod tests {
             ms_of("2025-11-17")
         );
         assert_eq!(fuzzy_ms(&json!({ "year": null })), 0);
+    }
+
+    /// What Nano keeps, and what it sent.
+    fn against(
+        site: Option<Track>,
+        local: Track,
+        changes: Vec<Change>,
+    ) -> (Track, Option<(Track, bool)>) {
+        let mut sent = None;
+        let kept = reconcile(
+            local,
+            changes,
+            |t| Ok(site.map(|s| *t = s)),
+            |t, listed| {
+                sent = Some((t.clone(), listed));
+                Ok(())
+            },
+        );
+        (kept.unwrap(), sent)
+    }
+
+    fn baka(last_read: f32, score: f32) -> Track {
+        Track {
+            tracker: MANGABAKA,
+            media_id: 5,
+            status: READING,
+            started: 1,
+            last_read,
+            score,
+            ..Track::default()
+        }
+    }
+
+    fn read_to(number: f32) -> Change {
+        Box::new(move |t| {
+            advance(t, number, 9);
+        })
+    }
+
+    #[test]
+    fn changes_keep_what_is_newer_on_the_site() {
+        let (site, old) = (baka(50., 80.), baka(10., 0.));
+        let (kept, sent) = against(Some(site.clone()), old.clone(), vec![]);
+        assert_eq!((kept, sent), (site.clone(), None), "opening only reads");
+
+        let (kept, sent) = against(Some(site.clone()), baka(11., 0.), vec![read_to(11.)]);
+        assert_eq!((kept, sent), (site.clone(), None), "never moved back");
+
+        let (kept, sent) = against(Some(site.clone()), baka(51., 0.), vec![read_to(51.)]);
+        assert_eq!(kept, baka(51., 80.));
+        assert_eq!(sent, Some((kept, true)));
+
+        let rated = baka(10., 90.);
+        let (before, after) = (old, rated.clone());
+        let edit: Change = Box::new(move |t| repeat_edit(t, &before, &after));
+        let (kept, _) = against(Some(site), rated, vec![edit]);
+        assert_eq!(kept, baka(50., 90.), "a new score leaves the chapters");
+    }
+
+    #[test]
+    fn chapters_read_offline_catch_the_site_up_later() {
+        let read = Track {
+            status: COMPLETED,
+            total: 12,
+            finished: 7,
+            ..baka(12., 0.)
+        };
+        let later = |site: Track| {
+            let read = read.clone();
+            against(
+                Some(Track { total: 12, ..site }),
+                read.clone(),
+                vec![Box::new(move |t| catch_up(t, &read))],
+            )
+        };
+        let (kept, sent) = later(baka(10., 80.));
+        assert_eq!(
+            (kept.last_read, kept.score, kept.status),
+            (12., 80., COMPLETED)
+        );
+        assert_eq!(
+            (kept.started, kept.finished),
+            (1, 7),
+            "the dates it was read"
+        );
+        assert!(sent.is_some());
+
+        let (kept, sent) = later(baka(20., 80.));
+        assert_eq!((kept.last_read, sent), (20., None), "the site moved on");
+    }
+
+    #[test]
+    fn a_missing_entry_is_only_added_by_a_change() {
+        let local = baka(11., 0.);
+        let (kept, sent) = against(None, local.clone(), vec![]);
+        assert_eq!((kept, sent), (local.clone(), None));
+        let (_, sent) = against(None, local.clone(), vec![read_to(11.)]);
+        assert_eq!(sent, Some((local, false)));
+    }
+
+    #[test]
+    fn nothing_is_sent_when_the_site_cannot_be_read() {
+        let result = reconcile(
+            baka(11., 0.),
+            vec![read_to(11.)],
+            |_| Err("offline".into()),
+            |_, _| panic!("sent old info"),
+        );
+        assert_eq!(result, Err("offline".into()));
     }
 
     #[test]

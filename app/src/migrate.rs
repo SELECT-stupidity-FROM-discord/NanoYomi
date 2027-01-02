@@ -661,6 +661,7 @@ impl Migrate {
                     s.tracks.retain(|t| t.tracker != track.tracker);
                     s.tracks.push(track.clone());
                 }
+                s.unsent_reads.extend(from.unsent_reads.iter().cloned());
             });
             if !keep_old {
                 // A record with no library entry and no progress gets dropped.
@@ -1745,6 +1746,7 @@ fn read_chapters_and_bookmarks_carry_over_by_number() {
         chapter_progress: Default::default(),
         reader_zoom: None,
         auto_download: None,
+        unsent_reads: vec![],
         custom_cover: None,
     };
     from.mark(&["/a/2".into()], true);
