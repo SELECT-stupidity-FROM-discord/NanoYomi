@@ -2,6 +2,7 @@
 
 use crate::extensions::{self, Ext, Repo};
 use crate::host::Host;
+use crate::icons;
 use crate::store::Store;
 use crate::{Source, call};
 use gpui::{AsyncApp, Context, Entity, SharedString, WeakEntity};
@@ -80,14 +81,13 @@ impl Registry {
                     let prepared: Vec<_> = extensions::installed(&dir)
                         .into_iter()
                         .map(|(pkg, jar)| {
-                            extensions::migrate_icon(&jar, &dir);
                             let key = extensions::key_for(&jar);
                             let version = extensions::version_of(&jar);
-                            let icon = extensions::icon_for(&jar, &dir);
+                            let icon = icons::icon_for(&jar, &dir);
                             (pkg, jar, key, version, icon)
                         })
                         .collect();
-                    extensions::sweep_icons(&dir);
+                    icons::sweep_icons(&dir);
                     prepared
                 })
                 .await;
@@ -509,7 +509,7 @@ async fn load(
 ) {
     let key = extensions::key_for(&jar);
     let version = extensions::version_of(&jar);
-    let icon = extensions::icon_for(&jar, &dir);
+    let icon = icons::icon_for(&jar, &dir);
     let result = call(host, cx, "load", json!({ "jar": jar, "signingKey": key })).await;
     let _ = this.update(cx, |r, cx| {
         apply_loaded(r, pkg, version, key, icon, result);

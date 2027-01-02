@@ -12,6 +12,9 @@ use std::sync::Arc;
 // Fixed for now. Could scale with RAM.
 pub const BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
+/// Icons bigger than this are rejected before they're read or decoded.
+pub const ICON_LIMIT: usize = 10 * 1024 * 1024;
+
 /// Pages up to this tall are drawn in one piece.
 const WHOLE_H: u32 = 4096;
 
@@ -165,6 +168,9 @@ pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Rejects images that expand past a small decode budget.
 pub fn valid(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > ICON_LIMIT {
+        return Err("image is too large".into());
+    }
     // AVIF decoding has no dimension or allocation limit, so it isn't allowed for icons.
     if image::guess_format(bytes).is_ok_and(|f| f == image::ImageFormat::Avif) {
         return Err("AVIF icons are not supported".into());
@@ -291,6 +297,33 @@ pub fn fill(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
         };
         vec![scaled.crop_imm((scaled.width() - w) / 2, (scaled.height() - h) / 2, w, h)]
     }
+}
+
+/// Crops transparent launcher padding before filling the icon box.
+pub fn fill_icon(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
+    move |img| fill(w, h)(trim_transparent(img))
+}
+
+/// Extension icons like Keiyoushi's have transparent padding, so trim it before filling the icon box.
+fn trim_transparent(img: DynamicImage) -> DynamicImage {
+    if !img.color().has_alpha() {
+        return img;
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (x, y, p) in rgba.enumerate_pixels() {
+        if p[3] > 8 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x0 >= x1 || y0 >= y1 || (x0 == 0 && y0 == 0 && x1 == w && y1 == h) {
+        return DynamicImage::ImageRgba8(rgba);
+    }
+    DynamicImage::ImageRgba8(image::imageops::crop_imm(&rgba, x0, y0, x1 - x0, y1 - y0).to_image())
 }
 
 pub fn fit(w: u32, h: u32) -> impl FnOnce(DynamicImage) -> Vec<DynamicImage> {
@@ -508,6 +541,11 @@ mod tests {
     #[test]
     fn valid_rejects_images_that_expand_past_the_budget() {
         assert!(valid(b"not an image").is_err());
+        assert!(
+            valid(&vec![0; ICON_LIMIT + 1])
+                .unwrap_err()
+                .contains("too large")
+        );
         assert!(
             valid(include_bytes!("../testdata/red.avif")).is_err(),
             "AVIF has no decode limit"

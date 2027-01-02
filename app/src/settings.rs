@@ -126,6 +126,7 @@ pub struct Settings {
     page: usize,
     /// Shows "Cleared" on the button until the next visit.
     covers_cleared: bool,
+    icons_cleared: bool,
     pages_cleared: bool,
     sync_host: Entity<TextInput>,
     sync_key: Entity<TextInput>,
@@ -213,6 +214,7 @@ impl Settings {
             registry,
             page: 0,
             covers_cleared: false,
+            icons_cleared: false,
             pages_cleared: false,
             sync_host,
             sync_key,
@@ -876,6 +878,25 @@ impl Render for Settings {
             "Cover cache",
             "Covers are kept for a week, so sites aren’t asked (or verified) again. Clear to fetch every cover fresh.",
             div().child(clear),
+        );
+        let clear_icons = small_button(
+            "icons-clear",
+            if self.icons_cleared {
+                "Cleared"
+            } else {
+                "Clear"
+            },
+            false,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            crate::covers::clear_icon_cache();
+            this.icons_cleared = true;
+            cx.notify();
+        }));
+        let icons = row(
+            "Repository icon cache",
+            "Cache repository icons locally for faster loading.",
+            div().child(clear_icons),
         );
         let cap = self.store.read(cx).page_cache_mb();
         let caps = crate::page_cache::CAPS_MB.map(|mb| {
@@ -2151,7 +2172,7 @@ impl Render for Settings {
                     "Lower these if a site starts refusing downloads.",
                     many(vec![sources_limit, pages_limit]),
                 ),
-                section("Storage", "", many(vec![storage, pages])),
+                section("Storage", "", many(vec![storage, icons, pages])),
             ],
             4 => vec![
                 section(
