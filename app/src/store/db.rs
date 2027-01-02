@@ -104,6 +104,7 @@ CREATE INDEX IF NOT EXISTS series_pos ON series(pos);
 CREATE TABLE IF NOT EXISTS chapters (key TEXT PRIMARY KEY REFERENCES series(key) ON DELETE CASCADE, list TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hidden_scanlators (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, pos INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (key, pos)) WITHOUT ROWID;
 -- kind 0 is the series itself, 1 and 2 what the two sync files last saw, so the tables below hold all three.
+-- In tracks, kind 3 is what's still unsent.
 CREATE TABLE IF NOT EXISTS sent (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, in_library INTEGER NOT NULL, read_url TEXT, read_page INTEGER, read_at INTEGER, PRIMARY KEY (key, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS marks (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, chapter TEXT NOT NULL, read INTEGER NOT NULL, PRIMARY KEY (key, kind, chapter)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bookmarks (key TEXT NOT NULL REFERENCES series(key) ON DELETE CASCADE, kind INTEGER NOT NULL, chapter TEXT NOT NULL, PRIMARY KEY (key, kind, chapter)) WITHOUT ROWID;
@@ -654,10 +655,14 @@ fn write_series(tx: &Transaction, key: &str, pos: usize, s: &Series) -> Res<()> 
         for (i, c) in v.categories.iter().enumerate() {
             category.execute(params![key, v.kind, i as i64, c])?;
         }
-        for (i, t) in v.tracks.iter().enumerate() {
+        let unsent = (v.kind == 0).then_some((3, s.unsent_reads.as_slice()));
+        let rows = [(v.kind, v.tracks)].into_iter().chain(unsent);
+        for (kind, i, t) in
+            rows.flat_map(|(kind, l)| l.iter().enumerate().map(move |(i, t)| (kind, i, t)))
+        {
             track.execute(params![
                 key,
-                v.kind,
+                kind,
                 i as i64,
                 t.tracker,
                 t.library_id,
@@ -1098,7 +1103,11 @@ impl Db {
             })?
         {
             let (key, kind, t) = row?;
-            if let Some(p) = index.get(key.as_str()).and_then(|&i| part(&mut data.series[i], kind)) {
+            if kind == 3 {
+                if let Some(&i) = index.get(key.as_str()) {
+                    data.series[i].unsent_reads.push(t);
+                }
+            } else if let Some(p) = index.get(key.as_str()).and_then(|&i| part(&mut data.series[i], kind)) {
                 p.tracks.push(t);
             }
         }
@@ -1330,6 +1339,7 @@ mod tests {
             bookmarks: ["/full/c1".to_string(), "/full/c2".to_string()].into(),
             categories: vec![2],
             tracks: vec![track(1), track(2)],
+            unsent_reads: vec![track(2)],
             independent_chapters: false,
             history_cleared_at: 13,
             chapter_progress: [(
@@ -1650,6 +1660,7 @@ mod tests {
         let s = &mut expected.series[0];
         s.reader_zoom = None;
         s.auto_download = None;
+        s.unsent_reads.clear();
         s.custom_cover = None;
         s.page_bookmarks.clear();
         s.chapter_progress.clear();

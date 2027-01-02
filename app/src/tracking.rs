@@ -58,7 +58,10 @@ impl Tracking {
                 }
             }),
         ];
-        store.update(cx, |s, _| s.track_error = None);
+        store.update(cx, |s, cx| {
+            s.track_error = None;
+            s.pull_tracks(&key.0, &key.1, cx);
+        });
         // Sync each configurable tracker's rating scale from the user's account in the background.
         for tracker in [track::ANILIST, track::KITSU, track::MANGABAKA] {
             let Some(login) = store.read(cx).login(tracker).cloned() else {
@@ -196,10 +199,18 @@ impl Tracking {
 
     /// Edits a linked entry here and on the site.
     fn change(&mut self, t: Track, f: impl FnOnce(&mut Track), cx: &mut Context<Self>) {
-        let mut t = self.track(t.tracker, cx).unwrap_or(t);
-        f(&mut t);
+        let before = self.track(t.tracker, cx).unwrap_or(t);
+        let mut after = before.clone();
+        f(&mut after);
         let key = self.key.clone();
-        self.store.update(cx, |s, cx| s.push_track(key, t, cx));
+        self.store.update(cx, |s, cx| {
+            s.push_track(
+                key,
+                after.clone(),
+                move |t| track::repeat_edit(t, &before, &after),
+                cx,
+            )
+        });
         crate::sync::run(self.store.clone(), cx);
     }
 
