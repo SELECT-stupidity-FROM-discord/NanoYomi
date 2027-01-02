@@ -355,8 +355,8 @@ pub fn install(ext: &Ext, data_dir: &Path) -> Result<PathBuf, String> {
     }
     save_key(&jar, &ext.key)?;
     let previous = previous_versions(&ext.pkg, &jar, data_dir);
-    let remove_old = icons::persist_icon(&jar, &previous, None, data_dir);
-    finish(&ext.pkg, &jar, data_dir, remove_old)
+    icons::persist_icon(&jar, &previous, None, data_dir);
+    finish(&ext.pkg, &jar, data_dir)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -408,8 +408,8 @@ pub fn install_local(
     }
     save_key(&jar, &local.key)?;
     let previous = previous_versions(&local.pkg, &jar, data_dir);
-    let remove_old = icons::persist_icon(&jar, &previous, picked, data_dir);
-    finish(&local.pkg, &jar, data_dir, remove_old)
+    icons::persist_icon(&jar, &previous, picked, data_dir);
+    finish(&local.pkg, &jar, data_dir)
 }
 
 fn previous_versions(pkg: &str, jar: &Path, data_dir: &Path) -> Vec<PathBuf> {
@@ -437,13 +437,11 @@ fn save_key(jar: &Path, key: &str) -> Result<(), String> {
     crate::atomic_write(&jar.with_extension("key"), key.as_bytes())
 }
 
-fn finish(pkg: &str, jar: &Path, data_dir: &Path, remove_old: bool) -> Result<PathBuf, String> {
+fn finish(pkg: &str, jar: &Path, data_dir: &Path) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(jar.with_extension("removed"));
-    if remove_old {
-        for (p, other) in installed(data_dir) {
-            if p == pkg && other != jar {
-                remove(&other, data_dir);
-            }
+    for (p, other) in installed(data_dir) {
+        if p == pkg && other != jar {
+            remove(&other, data_dir);
         }
     }
     Ok(jar.to_path_buf())
@@ -1019,17 +1017,32 @@ mod tests {
             &[("res/icon.png", &first)],
         );
         std::fs::create_dir(jar3.with_extension("icon")).unwrap();
-        assert!(
-            install(&blocked, &dir).is_ok(),
+        assert_eq!(
+            install(&blocked, &dir).unwrap(),
+            jar3,
             "the install still succeeds"
         );
         assert!(
-            jar2.exists()
-                && icon_for(&jar2, &dir).as_deref()
-                    == Some(format!("icons/{}", hash(&second)).as_str()),
-            "the old version stays when the new Icon sidecar cannot be written"
+            !jar2.exists() && !jar2.with_extension("icon").exists(),
+            "the old version and icon are removed when the new Icon sidecar cannot be written"
         );
-        assert!(dir.join("icons").join(hash(&second)).exists());
+        assert!(
+            icon_for(&jar3, &dir).is_none(),
+            "the new version has no icon"
+        );
+        assert!(
+            !dir.join("icons").join(hash(&second)).exists(),
+            "the old Managed icon is removed"
+        );
+        assert!(
+            dir.join("icons").join(hash(&first)).exists(),
+            "the new blob waits for the startup sweep"
+        );
+        sweep_icons(&dir);
+        assert!(
+            !dir.join("icons").join(hash(&first)).exists(),
+            "the startup sweep removes the orphaned blob"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1094,21 +1107,11 @@ mod tests {
         e.pkg = "my.ext".into();
         e.version = "1.9".into();
         e.icon_url = unreachable_icon_url();
-        let jar_old = repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.png", &first_icon)]);
-        install(&e, &dir).unwrap();
+        repo_jar(&dir, &e.pkg, &e.version, &[("res/icon.png", &first_icon)]);
+        let jar_old = install(&e, &dir).unwrap();
         let previous = icon_for(&jar_old, &dir).unwrap();
 
-        let mut failed = e.clone();
-        failed.version = "1.10".into();
-        let jar_failed = repo_jar(
-            &dir,
-            &failed.pkg,
-            &failed.version,
-            &[("res/icon.png", &png_with([9, 9, 9, 255]))],
-        );
-        std::fs::create_dir(jar_failed.with_extension("icon")).unwrap();
-        assert!(install(&failed, &dir).is_ok());
-        assert!(jar_old.exists() && jar_failed.exists());
+        let jar_leftover = repo_jar(&dir, &e.pkg, "1.10", &[("classes.dex", b"x")]);
 
         let mut next = e.clone();
         next.version = "1.11".into();
@@ -1121,7 +1124,7 @@ mod tests {
             "the icon from the older surviving version is kept"
         );
         assert!(dir.join(&previous).exists());
-        assert!(!jar_old.exists() && !jar_failed.exists());
+        assert!(!jar_old.exists() && !jar_leftover.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1334,6 +1337,35 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_icon_that_cannot_be_stored_falls_back_to_the_jar_icon() {
+        let dir = temp("picked-store-failure");
+        let picked_bytes = png_with([1, 2, 3, 255]);
+        let picked = dir.join("picked.png");
+        std::fs::write(&picked, &picked_bytes).unwrap();
+        let jar_bytes = png_with([4, 5, 6, 255]);
+        std::fs::create_dir_all(icons_dir(&dir)).unwrap();
+        let blocked = icons_dir(&dir).join(hash(&picked_bytes));
+        std::fs::create_dir(&blocked).unwrap();
+        let jar = install_local(
+            &local_jar(&dir, "my.ext", "1.0", &[("res/icon.png", &jar_bytes)]),
+            Some(&picked),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            icon_for(&jar, &dir).as_deref(),
+            Some(format!("icons/{}", hash(&jar_bytes)).as_str()),
+            "a picked icon that cannot be stored falls back to the JAR icon"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("icons").join(hash(&jar_bytes))).unwrap(),
+            jar_bytes
+        );
+        assert!(blocked.is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn local_icons_fall_back_from_picked_to_jar_to_previous() {
         let dir = temp("local-fallback");
         let picked = dir.join("picked.png");
@@ -1424,6 +1456,62 @@ mod tests {
             "the updated extension keeps its own picked icon"
         );
         assert!(!old_b.exists(), "the replaced version is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    struct RestorePermissions {
+        path: PathBuf,
+        permissions: std::fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.permissions.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sidecar_replace_keeps_the_old_icon_pointer() {
+        let dir = temp("sidecar-replace");
+        let first = png_with([1, 2, 3, 255]);
+        let source = dir.join("first.png");
+        std::fs::write(&source, &first).unwrap();
+        let picked = local(&dir, "my.ext", "1.0");
+        let jar = install_local(&picked, Some(&source), &dir).unwrap();
+        let old_pointer = icon_for(&jar, &dir).unwrap();
+        let new_source = dir.join("second.png");
+        std::fs::write(&new_source, png_with([4, 5, 6, 255])).unwrap();
+
+        let ext_dir = crate::extensions_dir(&dir);
+        let blocked = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&ext_dir).unwrap().permissions();
+            let _restore = RestorePermissions {
+                path: ext_dir.clone(),
+                permissions,
+            };
+            std::fs::set_permissions(&ext_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = ext_dir.join(".write-probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                false
+            } else {
+                crate::icons::persist_icon(&jar, &[], Some(&new_source), &dir);
+                true
+            }
+        };
+
+        if blocked {
+            assert_eq!(
+                icon_for(&jar, &dir).as_deref(),
+                Some(old_pointer.as_str()),
+                "the old sidecar stays valid when its replacement fails"
+            );
+            assert_eq!(std::fs::read(dir.join(&old_pointer)).unwrap(), first);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

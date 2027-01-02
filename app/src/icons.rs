@@ -66,13 +66,19 @@ fn read_icon_file(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Saves image bytes under `icons/<sha256>.img` and returns the relative pointer.
+#[cfg(test)]
 pub fn store_icon(data_dir: &Path, bytes: &[u8]) -> Result<String, String> {
     crate::images::valid(bytes)?;
+    write_icon_blob(data_dir, bytes)
+}
+
+/// Writes already-validated bytes under `icons/<sha256>.img` and returns the relative pointer.
+fn write_icon_blob(data_dir: &Path, bytes: &[u8]) -> Result<String, String> {
     let name = format!("{:x}.img", sha2::Sha256::digest(bytes));
     let dir = icons_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(&name);
-    if !target.exists()
+    if !target.is_file()
         && let Err(e) = crate::atomic_write(&target, bytes)
         && !target.is_file()
     {
@@ -212,46 +218,66 @@ pub(crate) fn local_icon_bytes(jar: &Path, picked: Option<&Path>) -> Option<Vec<
     jar_icon(jar)
 }
 
-/// Uses the picked, JAR, or previous Managed icon; false keeps old versions when the sidecar can't be written.
-pub fn persist_icon(
-    jar: &Path,
-    previous: &[PathBuf],
-    picked: Option<&Path>,
-    data_dir: &Path,
-) -> bool {
-    let _guard = lock_icons();
-    let pointer = store_picked_icon(picked, data_dir)
-        .or_else(|| jar_icon(jar).and_then(|bytes| store_icon(data_dir, &bytes).ok()))
-        .or_else(|| previous.iter().find_map(|old| icon_for(old, data_dir)));
-    let Some(pointer) = pointer else {
-        return true;
-    };
-    let icon_file = jar.with_extension("icon");
-    if std::fs::read_to_string(&icon_file)
-        .ok()
-        .and_then(|text| managed_hash(text.trim()))
-        == managed_hash(&pointer)
+/// Uses the picked, JAR, or previous Managed icon; failures leave the extension without an icon.
+pub fn persist_icon(jar: &Path, previous: &[PathBuf], picked: Option<&Path>, data_dir: &Path) {
+    if let Some(bytes) = read_picked_icon(picked)
+        && save_icon(jar, data_dir, &bytes)
     {
-        return true;
+        return;
     }
-    match crate::atomic_write(&icon_file, pointer.as_bytes()) {
+    if let Some(bytes) = jar_icon(jar)
+        && save_icon(jar, data_dir, &bytes)
+    {
+        return;
+    }
+    let _guard = lock_icons();
+    let Some(pointer) = previous.iter().find_map(|old| icon_for(old, data_dir)) else {
+        return;
+    };
+    if let Err(e) = write_sidecar(jar, &pointer) {
+        eprintln!("icon: {e}");
+    }
+}
+
+/// Returns false when saving the icon fails, so callers try the next source.
+fn save_icon(jar: &Path, data_dir: &Path, bytes: &[u8]) -> bool {
+    let _guard = lock_icons();
+    let pointer = match write_icon_blob(data_dir, bytes) {
+        Ok(pointer) => pointer,
+        Err(e) => {
+            eprintln!("icon: {e}");
+            return false;
+        }
+    };
+    match write_sidecar(jar, &pointer) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("icon: {}: {e}", icon_file.display());
+            eprintln!("icon: {e}");
             false
         }
     }
 }
 
+fn write_sidecar(jar: &Path, pointer: &str) -> Result<(), String> {
+    let icon_file = jar.with_extension("icon");
+    if std::fs::read_to_string(&icon_file)
+        .ok()
+        .and_then(|text| managed_hash(text.trim()))
+        == managed_hash(pointer)
+    {
+        return Ok(());
+    }
+    crate::atomic_write(&icon_file, pointer.as_bytes())
+        .map_err(|e| format!("{}: {e}", icon_file.display()))
+}
+
 /// A bad picked icon logs an error so callers fall back to the next source.
-fn store_picked_icon(icon: Option<&Path>, data_dir: &Path) -> Option<String> {
-    icon.and_then(|p| {
-        match read_valid_picked_icon(p).and_then(|bytes| store_icon(data_dir, &bytes)) {
-            Ok(pointer) => Some(pointer),
-            Err(e) => {
-                eprintln!("icon: {e}");
-                None
-            }
+fn read_picked_icon(icon: Option<&Path>) -> Option<Vec<u8>> {
+    icon.and_then(|p| match read_valid_picked_icon(p) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            eprintln!("icon: {e}");
+            None
         }
     })
 }
