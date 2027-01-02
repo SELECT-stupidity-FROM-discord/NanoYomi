@@ -37,6 +37,41 @@ pub fn running(base: &str) -> bool {
         .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
 }
 
+/// Asks the solver to list its sessions, the cheapest call it answers, and
+/// says what came back. Backs the Test button in Settings.
+pub fn test(base: &str) -> Result<String, String> {
+    let body = json!({ "cmd": "sessions.list" });
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build();
+    let mut res = ureq::Agent::new_with_config(config)
+        .post(&format!("{base}/v1"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .map_err(|e| format!("Solver: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Solver: {e}"))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("Solver: unexpected reply (HTTP {status})"))?;
+    if status != 200 || v["status"] != "ok" {
+        return Err(format!(
+            "Solver: {}",
+            v["message"]
+                .as_str()
+                .or(v["detail"].as_str())
+                .unwrap_or("failed")
+        ));
+    }
+    Ok(match v["version"].as_str() {
+        Some(version) => format!("Solver is up (version {version})."),
+        None => "Solver is up.".into(),
+    })
+}
+
 #[derive(Debug)]
 pub struct Solved {
     pub cookies: Vec<String>,
